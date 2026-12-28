@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RIDEZA Rider Partner</title>
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+<main id="app" style="padding:40px 20px">
+  <span class="brand-mark">R</span>
+  <h2 style="margin:18px 0">Welcome to RIDEZA Rider Partner</h2>
+  <section id="phone-box">
+    <div class="field"><label>Mobile number</label>
+    <input id="phone" type="tel" inputmode="numeric" maxlength="10"></div>
+    <button class="btn btn-primary" id="send">Get OTP</button>
+  </section>
+  <section id="otp-box" hidden>
+    <div class="field"><label>OTP</label>
+    <input id="otp" type="tel" inputmode="numeric" maxlength="6"></div>
+    <button class="btn btn-primary" id="verify">Verify</button>
+    <button class="btn btn-light" id="resend">Resend OTP</button>
+    <button class="btn btn-light" id="change">Change number</button>
+  </section>
+  <section id="home-box" hidden>
+    <p id="who"></p>
+    <a class="btn btn-primary" href="register.html">Continue</a>
+    <button class="btn btn-light" id="logout">Logout</button>
+  </section>
+  <p class="error" id="msg" role="status"></p>
+  <div id="captcha"></div>
+</main>
+<script type="module" src="js/auth.js"></script>
+</body>
+</html>
