@@ -1,16 +1,21 @@
 {
+  "id": "./index.html",
   "name": "RIDEZA Rider Partner",
   "short_name": "RIDEZA Partner",
+  "description": "RIDEZA Partner app for Bike, Auto, and Car riders to accept rides, track earnings, and manage payouts.",
+  "lang": "en",
+  "dir": "ltr",
   "start_url": "./index.html",
   "scope": "./",
   "display": "standalone",
   "orientation": "portrait",
   "background_color": "#142766",
   "theme_color": "#142766",
+  "categories": ["business", "travel", "navigation"],
   "icons": [
-    { "src": "./partner-icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
-    { "src": "./partner-icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "maskable" },
-    { "src": "./partner-icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
-    { "src": "./partner-icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+    { "src": "./IMG_partner-icon-192_png_20261230_002203.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "./IMG_partner-icon-192_png_20261230_002203.png", "sizes": "192x192", "type": "image/png", "purpose": "maskable" },
+    { "src": "./IMG_partner-icon-512_png_20261230_002208.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "./IMG_partner-icon-512_png_20261230_002208.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
   ]
 }
