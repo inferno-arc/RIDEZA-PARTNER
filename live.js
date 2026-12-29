@@ -7,11 +7,11 @@ import {
   where,
   onSnapshot,
   doc,
+  setDoc,
   runTransaction,
   serverTimestamp
 } from "https://www.gstatic.com/firebasejs/13.5.1/firebase-firestore.js";
 
-const MAX_KM = 8;
 const EXPIRE_SEC = 600; // 10 minutes (matches Firestore rules)
 
 const db = getFirestore(auth.app);
@@ -19,6 +19,7 @@ const view = document.getElementById("view");
 const esc = (t) => String(t ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
 const row = (a, b) => `<div class="row"><span>${a}</span><strong>${b}</strong></div>`;
 
+let maxKm = 8;
 let user = null;
 let profile = {};
 let driver = {};
@@ -28,6 +29,7 @@ let list = [];
 let here = null;
 let gpsError = "";
 let dbError = "";
+let statusSentAt = 0;
 let stopSearching = null;
 
 const rejected = new Set();
@@ -41,7 +43,6 @@ function away(p) {
   return 12742 * Math.asin(Math.sqrt(h));
 }
 
-// Handles brand-new rides whose serverTimestamp hasn't resolved yet
 function left(b) {
   const created = b.createdAt?.toMillis ? b.createdAt.toMillis() : Date.now();
   return Math.max(0, Math.ceil(EXPIRE_SEC - Math.max(0, Date.now() - created) / 1000));
@@ -84,13 +85,26 @@ function notifyRide(b, km) {
   setTimeout(() => box.remove(), 6000);
 }
 
+function pushStatus() {
+  if (!user || !driver.approved || driver.suspended || !here) return;
+  if (Date.now() - statusSentAt < 15000) return;
+  statusSentAt = Date.now();
+  setDoc(doc(db, "driverStatus", user.uid), {
+    online: true,
+    loc: { lat: here.latitude, lng: here.longitude },
+    vehicle: profile.vehicle || "",
+    name: profile.name || "Rider",
+    updatedAt: serverTimestamp()
+  }, { merge: true }).catch(() => {});
+}
+
 function blockMessage() {
   if (driver.suspended) return ["Account suspended", "Contact RIDEZA support to reactivate your account."];
   if (!driver.approved) return ["Waiting for admin approval", "Ask the admin to approve your account in the Admin Panel before viewing rides."];
   if ((wallet.pending || 0) >= 100) return ["Commission payment due", `Your pending commission is ₹${wallet.pending}. Pay it so it drops below ₹100 to accept rides.`];
   if (!profile.vehicle) return ["Vehicle not saved", "Open Profile → Vehicle Information and save Bike, Auto, or Car."];
   if (hasActiveRide) return ["Active ride in progress", "Finish your current ride in My Requests before accepting a new one."];
-  if (!here) return ["Location (GPS) required", gpsError || "Allow location access so we can show rides within 8 km."];
+  if (!here) return ["Location (GPS) required", gpsError || `Allow location access so we can show rides within ${maxKm} km.`];
   return null;
 }
 
@@ -106,15 +120,15 @@ function render() {
   const fresh = list.filter(b => !rejected.has(b.id) && left(b) > 0);
   const sameVehicle = fresh.filter(b => b.vehicle === vehicle);
   const open = sameVehicle
-    .filter(b => away(b.pickupPoint) <= MAX_KM)
+    .filter(b => away(b.pickupPoint) <= maxKm)
     .sort((a, b) => away(a.pickupPoint) - away(b.pickupPoint));
 
   open.forEach(b => notifyRide(b, away(b.pickupPoint)));
 
   if (!open.length) {
     view.innerHTML = `<div class="empty">
-      <h3>Waiting for ${esc(vehicle)} rides (within ${MAX_KM} km)</h3>
-      <p>${fresh.length} searching total · ${sameVehicle.length} ${esc(vehicle)} · 0 within ${MAX_KM} km.
+      <h3>Waiting for ${esc(vehicle)} rides (within ${maxKm} km)</h3>
+      <p>${fresh.length} searching total · ${sameVehicle.length} ${esc(vehicle)} · 0 within ${maxKm} km.
       ${dbError ? "<br><b>" + esc(dbError) + "</b>" : ""}</p>
     </div>`;
     return;
@@ -125,6 +139,7 @@ function render() {
     return `<div class="card">
       <span class="badge">${esc(b.payment || "Cash")} · ${km.toFixed(1)} km away</span>
       ${row("Vehicle", esc(b.vehicle))}
+      ${b.passengerName ? row("Passenger", esc(b.passengerName)) : ""}
       ${row("Pickup", esc(b.pickup))}
       ${row("Drop", esc(b.drop))}
       ${row("To pickup", km.toFixed(1) + " km")}
@@ -169,7 +184,7 @@ async function accept(id) {
       const found = await t.get(ref);
       const b = found.data();
       if (!b || b.status !== "Searching") throw new Error("Ride already taken or cancelled.");
-      if (away(b.pickupPoint) > MAX_KM) throw new Error(`Ride is more than ${MAX_KM} km away.`);
+      if (away(b.pickupPoint) > maxKm) throw new Error(`Ride is more than ${maxKm} km away.`);
       if (left(b) <= 0) throw new Error("Ride request expired.");
       t.update(ref, { status: "Rider assigned", driverId: user.uid, acceptedAt: serverTimestamp() });
     });
@@ -182,19 +197,11 @@ async function accept(id) {
 
 view.addEventListener("click", (e) => {
   const acc = e.target.closest("[data-accept]");
-  if (acc) {
-    acc.disabled = true;
-    accept(acc.dataset.accept);
-    return;
-  }
+  if (acc) { acc.disabled = true; accept(acc.dataset.accept); return; }
   const rej = e.target.closest("[data-reject]");
-  if (rej) {
-    rejected.add(rej.dataset.reject);
-    render();
-  }
+  if (rej) { rejected.add(rej.dataset.reject); render(); }
 });
 
-// Request browser notification permission on first tap
 document.addEventListener("click", () => {
   if ("Notification" in window && Notification.permission === "default") {
     Notification.requestPermission().catch(() => {});
@@ -205,8 +212,13 @@ onAuthStateChanged(auth, (u) => {
   if (!u || u.isAnonymous) return location.replace("login.html");
   user = u;
 
+  onSnapshot(doc(db, "settings", "app"), (s) => {
+    const k = Number(s.data()?.maxKm);
+    if (k > 0) maxKm = k;
+    render();
+  }, () => {});
   onSnapshot(doc(db, "users", u.uid), (s) => { profile = s.data() || {}; render(); });
-  onSnapshot(doc(db, "drivers", u.uid), (s) => { driver = s.data() || {}; listenSearching(); render(); });
+  onSnapshot(doc(db, "drivers", u.uid), (s) => { driver = s.data() || {}; listenSearching(); pushStatus(); render(); });
   onSnapshot(doc(db, "driverWallets", u.uid), (s) => { wallet = s.data() || {}; render(); });
   onSnapshot(query(collection(db, "bookings"), where("driverId", "==", u.uid)), (s) => {
     hasActiveRide = s.docs.some(d => !["Completed", "Cancelled"].includes(d.data().status));
@@ -218,8 +230,8 @@ onAuthStateChanged(auth, (u) => {
     render();
   } else {
     navigator.geolocation.watchPosition(
-      (p) => { here = p.coords; gpsError = ""; render(); },
-      () => { gpsError = "Allow location access to see rides within 8 km."; render(); },
+      (p) => { here = p.coords; gpsError = ""; pushStatus(); render(); },
+      () => { gpsError = `Allow location access to see rides within ${maxKm} km.`; render(); },
       { enableHighAccuracy: true, maximumAge: 10000, timeout: 15000 }
     );
   }
