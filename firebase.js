@@ -10,4 +10,4 @@ const firebaseConfig = {
   appId: "1:345535283628:web:7c05b7bb3676ca33c0ba09"
 };
 
-export const auth = getAuth(initializeApp(firebaseConfig));
+export const auth = getAuth(initializeApp(firebaseConfig, "partner"));
