@@ -4,7 +4,6 @@ import { onAuthStateChanged, signOut, deleteUser }
 import {
   getFirestore,
   doc,
-  getDoc,
   collection,
   query,
   where,
@@ -17,7 +16,6 @@ import {
   increment
 } from "https://www.gstatic.com/firebasejs/13.5.1/firebase-firestore.js";
 
-const MAX_KM = 8;
 const EXPIRE_MS = 600000;
 const WA = "917093255198", TG = "RidezaSupport";
 
@@ -32,22 +30,31 @@ const cleanPhone = (v) => {
 };
 
 let user = null, online = false, note = "", date = "";
-let here = null, sentAt = 0, rLatest = 0;
+let here = null, sentAt = 0, statusSentAt = 0, rLatest = 0;
+let maxKm = 8, commissionPct = 10;
 let contact = {}, contactId = "", sentId = "", sentUpiId = "";
 let unsubs = [], stopAlerts = null;
 const alerted = new Set();
-const picked = {};
-const data = { driver: {}, docs: {}, wallet: {}, profile: {}, bookings: [], ledger: [], notifications: [], messages: [] };
+const data = {
+  driver: {}, docs: {}, docFiles: {}, wallet: {}, profile: {}, settings: {},
+  bookings: [], ledger: [], notifications: [], messages: [], payReqs: []
+};
 const riderPhone = () => data.profile.phone || user?.phoneNumber || "";
 
 const DOCS = [
-  ["photo", "Profile photo", true],
-  ["licence", "Driving Licence", true],
-  ["rc", "Vehicle RC", true],
-  ["insurance", "Vehicle Insurance", true],
-  ["puc", "PUC Certificate", true],
-  ["identity", "Identity (masked Aadhaar or Voter ID)", true],
-  ["permit", "Permit (if legally required)", false]
+  ["photo", "🧑", "Profile photo", true],
+  ["licence", "🪪", "Driving Licence", true],
+  ["rc", "🛵", "Vehicle RC", true],
+  ["insurance", "📄", "Vehicle Insurance", true],
+  ["puc", "🌿", "PUC Certificate", true],
+  ["identity", "🆔", "Identity (masked Aadhaar / Voter ID)", true]
+];
+const RIDER_CANCEL_REASONS = [
+  "Customer not answering",
+  "Vehicle breakdown / puncture",
+  "Pickup is too far / traffic",
+  "Wrong pickup location",
+  "Other"
 ];
 const ICONS = {
   home: "M3 11l9-8 9 8v10h-6v-6H9v6H3z",
@@ -58,7 +65,14 @@ const ICONS = {
   documents: "M6 3h9l4 4v14H6zM9 13l2 2 4-4",
   safety: "M12 3l8 3v6c0 5-4 8-8 9-4-1-8-4-8-9V6z"
 };
-const TE = { home: "హోమ్", requests: "రైడ్స్", earnings: "సంపాదన", wallet: "వాలెట్", profile: "ప్రొఫైల్", documents: "పత్రాలు", safety: "భద్రత", notifications: "నోటిఫికేషన్లు" };
+const TE = {
+  home: "హోమ్", requests: "రైడ్స్", earnings: "సంపాదన", wallet: "వాలెట్", profile: "ప్రొఫైల్",
+  documents: "పత్రాలు", safety: "భద్రత", notifications: "నోటిఫికేషన్లు",
+  personal: "వ్యక్తిగత వివరాలు", vehicle: "వాహన వివరాలు", verification: "ధృవీకరణ స్థితి",
+  rating: "నా రేటింగ్", payments: "చెల్లింపు చరిత్ర", rides: "నా రైడ్స్",
+  help: "సహాయం", settings: "సెట్టింగ్స్", language: "భాష",
+  privacy: "గోప్యతా విధానం", terms: "నిబంధనలు"
+};
 const MENU = [
   ["personal", "Personal Information"], ["vehicle", "Vehicle Information"], ["documents", "Documents"],
   ["verification", "Verification Status"], ["rating", "My Rating"], ["earnings", "Earnings"],
@@ -68,7 +82,9 @@ const MENU = [
 ];
 
 const icon = (n) => `<svg viewBox="0 0 24 24"><path d="${ICONS[n] || ICONS.documents}"/></svg>`;
-const title = (k) => (local("lang", "en") === "te" && TE[k]) || (MENU.find(m => m[0] === k)?.[1]) || k[0].toUpperCase() + k.slice(1);
+const isTe = () => local("lang", "en") === "te";
+const t = (en, te) => (isTe() ? te : en);
+const title = (k) => (isTe() && TE[k]) || (MENU.find(m => m[0] === k)?.[1]) || k[0].toUpperCase() + k.slice(1);
 const card = (html, cls = "") => `<div class="card ${cls}">${html}</div>`;
 const row = (a, b) => `<div class="row"><span>${a}</span><strong>${b}</strong></div>`;
 const empty = (h, p) => `<div class="empty"><h3>${h}</h3><p>${p}</p></div>`;
@@ -77,16 +93,26 @@ const link = (text, href, cls = "btn-light") => `<a class="btn ${cls}" href="${h
 const field = (name, label, value) => `<div class="field"><label>${label}</label><input name="${name}" maxlength="60" value="${esc(value)}"></div>`;
 const money = (n) => "₹" + Math.round((Number(n) || 0) * 100) / 100;
 
-const when = (t) => t?.toDate ? t.toDate() : null;
+const when = (ts) => ts?.toDate ? ts.toDate() : null;
 const day = (d) => d ? d.toLocaleDateString("en-CA") : "";
 const completed = () => data.bookings.filter(b => b.status === "Completed");
 const share = (b) => (b.fare || 0) - (b.commission || 0);
 const pending = () => data.wallet.pending || 0;
-const docStatus = (k) => data.docs[k] || "Not uploaded";
 const active = () => data.bookings.find(b => !["Completed", "Cancelled"].includes(b.status));
 const save = (b, values) => setDoc(doc(db, "bookings", b.id), values, { merge: true });
 
-/* ===== Rating calculated from real bookings ===== */
+/* Document status across sub-docs + legacy doc */
+function docState(k) {
+  const f = data.docFiles[k];
+  const leg = data.docs[k];
+  if (f?.status === "Approved" || leg === "Approved") return { status: "Approved", reason: "", hasImg: !!f?.data };
+  if (f?.status === "Rejected" || leg === "Rejected") return { status: "Rejected", reason: f?.rejectReason || "", hasImg: !!f?.data };
+  if (f?.data) return { status: "Submitted", reason: "", hasImg: true };
+  if (leg && String(leg).startsWith("data:image")) return { status: "Submitted", reason: "", hasImg: true };
+  return { status: leg || "Not uploaded", reason: "", hasImg: false };
+}
+
+/* Rating calculated from real bookings */
 const ratedRides = () => data.bookings.filter(b => Number(b.rating) >= 1 && Number(b.rating) <= 5);
 function avgRating() {
   const list = ratedRides();
@@ -110,28 +136,42 @@ function since(days) {
 }
 function total(from, to) {
   return money(completed().filter(b => {
-    const t = when(b.completedAt);
-    return t && t >= from && (!to || t < to);
+    const dt = when(b.completedAt);
+    return dt && dt >= from && (!to || dt < to);
   }).reduce((sum, b) => sum + share(b), 0));
 }
 const week = () => since((new Date().getDay() + 6) % 7);
 const month = () => since(new Date().getDate() - 1);
 
 function blockReason() {
-  if (data.driver.suspended) return "Your account is suspended.";
-  if (!data.driver.approved) return "Waiting for admin approval.";
-  if (DOCS.some(([k, , required]) => required && docStatus(k) !== "Approved")) return "All required documents must be approved.";
-  if (pending() >= 100) return "Pay your pending commission to get new rides.";
-  if (active()) return "Finish your active ride first.";
+  if (data.driver.suspended) return t("Your account is suspended.", "మీ ఖాతా సస్పెండ్ చేయబడింది.");
+  if (!data.driver.approved) return t("Waiting for admin approval.", "అడ్మిన్ ఆమోదం కోసం వేచి ఉంది.");
+  if (DOCS.some(([k, , , required]) => required && docState(k).status !== "Approved"))
+    return t("All required documents must be approved.", "అన్ని అవసరమైన పత్రాలు ఆమోదించబడాలి.");
+  if (pending() >= 100) return t("Pay your pending commission to get new rides.", "కొత్త రైడ్స్ కోసం పెండింగ్ కమిషన్ చెల్లించండి.");
+  if (active()) return t("Finish your active ride first.", "ముందుగా మీ ప్రస్తుత రైడ్‌ను పూర్తి చేయండి.");
   return "";
 }
 
-/* ===== Notification red dot (messages + notifications) ===== */
+/* ===== Sync Online/Offline + Live GPS to Firestore (for Admin Live Map) ===== */
+function pushOnlineStatus(forceOnline = null) {
+  if (!user) return;
+  const isOn = forceOnline !== null ? forceOnline : online;
+  const payload = {
+    online: !!isOn,
+    vehicle: data.profile.vehicle || "",
+    name: data.profile.name || "Rider",
+    updatedAt: serverTimestamp()
+  };
+  if (here) payload.loc = { lat: here.latitude, lng: here.longitude };
+  setDoc(doc(db, "driverStatus", user.uid), payload, { merge: true }).catch(() => {});
+}
+
+/* ===== Notification red dot ===== */
 function allNotes() {
   const fromMsgs = data.messages.map(m => ({ title: "RIDEZA", text: m.text || "", sec: m.createdAt?.seconds || 0 }));
   const fromNotes = data.notifications.map(n => ({ title: n.title || "RIDEZA", text: n.text || "", sec: n.createdAt?.seconds || 0 }));
   const merged = [...fromMsgs, ...fromNotes].sort((a, b) => b.sec - a.sec);
-  // Deduplicate entries written to both collections at the same time
   const seen = new Set();
   return merged.filter(n => {
     const key = n.text + "|" + Math.floor(n.sec / 5);
@@ -159,12 +199,10 @@ function paintBellDot() {
     }
   });
 }
-
 function updateLatestNote() {
   rLatest = Math.max(0, ...allNotes().map(n => n.sec || 0));
   paintBellDot();
 }
-
 function markNotesSeen() {
   localStorage.setItem("rSeen", String(rLatest));
   paintBellDot();
@@ -183,26 +221,26 @@ const screens = {
     const reason = blockReason();
     const avg = avgRating();
     const tiles = ["requests", "earnings", "wallet", "documents", "safety", "profile"];
-    return card(`<div class="split"><div><strong>${online ? "You're online" : "You're offline"}</strong>
-        <div class="muted">${esc(note || reason || "Ready to go online")}</div></div>
+    return card(`<div class="split"><div><strong>${online ? t("You're online", "మీరు ఆన్‌లైన్‌లో ఉన్నారు") : t("You're offline", "మీరు ఆఫ్‌లైన్‌లో ఉన్నారు")}</strong>
+        <div class="muted">${esc(note || reason || t("Ready to go online", "ఆన్‌లైన్‌లోకి వెళ్లడానికి సిద్ధంగా ఉన్నారు"))}</div></div>
         <button class="switch ${online ? "on" : ""}" data-act="online" aria-label="Online"><i></i></button></div>`) +
-      (pending() >= 100 ? card(`<strong>Payment due: ${money(pending())}</strong>${button("Pay Now", "pay")}`, "warn") : "") +
+      (pending() >= 100 ? card(`<strong>${t("Payment due", "చెల్లించవలసిన కమిషన్")}: ${money(pending())}</strong>${button(t("Pay Now", "ఇప్పుడే చెల్లించండి"), "pay")}`, "warn") : "") +
       `<div class="grid">${[
-        ["Today's earnings", total(since(0))],
-        ["Today's rides", completed().filter(b => day(when(b.completedAt)) === day(new Date())).length],
-        ["This week", total(week())],
-        ["This month", total(month())],
-        ["Total rides", completed().length],
-        ["Pending commission", money(pending())],
-        ["Rating", avg ? "★ " + avg : "—"],
-        ["Status", data.driver.approved ? "Verified" : "Pending"]
+        [t("Today's earnings", "ఈరోజు సంపాదన"), total(since(0))],
+        [t("Today's rides", "ఈరోజు రైడ్స్"), completed().filter(b => day(when(b.completedAt)) === day(new Date())).length],
+        [t("This week", "ఈ వారం"), total(week())],
+        [t("This month", "ఈ నెల"), total(month())],
+        [t("Total rides", "మొత్తం రైడ్స్"), completed().length],
+        [t("Pending commission", "పెండింగ్ కమిషన్"), money(pending())],
+        [t("Rating", "రేటింగ్"), avg ? "★ " + avg : "—"],
+        [t("Status", "స్థితి"), data.driver.approved ? t("Verified", "ధృవీకరించబడింది") : t("Pending", "పెండింగ్")]
       ].map(([a, b]) => card(`<b>${b}</b><span class="muted">${a}</span>`)).join("")}</div>
       <div class="grid">${tiles.map(k => `<button class="card tile" data-go="${k}">${icon(k)}<div><strong>${title(k)}</strong></div></button>`).join("")}</div>`;
   },
 
   requests() {
     const b = active();
-    if (!b) return empty("No active ride", "Tap Live requests for new bookings within 8 km.");
+    if (!b) return empty(t("No active ride", "యాక్టివ్ రైడ్ లేదు"), t(`Tap Live requests for new bookings within ${maxKm} km.`, `${maxKm} కి.మీ. లోపల కొత్త బుకింగ్‌ల కోసం Live requests నొక్కండి.`));
     if (contactId !== b.id) {
       contactId = b.id; contact = {};
       onSnapshot(doc(db, "bookingContact", b.id), s => { contact = s.data() || {}; render(); }, () => {});
@@ -225,36 +263,52 @@ const screens = {
     const isUpi = b.payment === "UPI";
     const p = started ? b.dropPoint : b.pickupPoint;
     return card(`<span class="badge">${esc(b.status)} · ${esc(b.payment || "Cash")}</span>` +
-        row("Customer", esc(contact.name || "Customer")) + row("Mobile", esc(contact.phone || "Not given")) +
-        row("Pickup", esc(b.pickup)) + row("Drop", esc(b.drop)) +
-        row(isUpi ? "Collect via UPI" : "Collect cash", money(b.fare))) +
+        row(t("Customer", "కస్టమర్"), esc(contact.name || "Customer")) + row(t("Mobile", "మొబైల్"), esc(contact.phone || "Not given")) +
+        row(t("Pickup", "పికప్"), esc(b.pickup)) + row(t("Drop", "గమ్యం"), esc(b.drop)) +
+        row(isUpi ? t("Collect via UPI", "UPI ద్వారా తీసుకోండి") : t("Collect cash", "నగదు తీసుకోండి"), money(b.fare))) +
       (!phone ? card("<strong>Add your mobile number</strong><p class='muted'>Open Profile → Personal Information so the customer can call you.</p>", "warn") : "") +
       (isUpi && !data.profile.upi ? card("<strong>Add your UPI ID</strong><p class='muted'>Open Profile → Personal Information to add your UPI ID, or collect cash.</p>", "warn") : "") +
       (isUpi && started ? card("<strong>Verify UPI payment</strong><p class='muted'>Confirm " + money(b.fare) + " arrived in your UPI app / bank SMS before completing the ride.</p>") : "") +
-      link(started ? "Go to drop" : "Go to customer", "https://www.google.com/maps/dir/?api=1&destination=" + p.lat + "," + p.lng, "btn-primary") +
-      (contact.phone ? link("Call customer", "tel:+91" + esc(contact.phone)) : "") +
-      (started ? button("Complete ride", "finishRide")
-        : card(`<div class="field"><label>Customer OTP</label><input id="rideOtp" type="tel" maxlength="4" placeholder="4-digit OTP"></div>` + button("Start ride", "startRide")));
+      link(started ? t("Go to drop", "గమ్యానికి వెళ్ళండి") : t("Go to customer", "కస్టమర్ వద్దకు వెళ్ళండి"), "https://www.google.com/maps/dir/?api=1&destination=" + p.lat + "," + p.lng, "btn-primary") +
+      (contact.phone ? link(t("Call customer", "కస్టమర్‌కు కాల్"), "tel:+91" + esc(contact.phone)) : "") +
+      (started
+        ? button(t("Complete ride", "రైడ్ పూర్తి చేయండి"), "finishRide")
+        : card(`<div class="field"><label>${t("Customer OTP", "కస్టమర్ OTP")}</label><input id="rideOtp" type="tel" maxlength="4" placeholder="4-digit OTP"></div>` +
+            button(t("Start ride", "రైడ్ ప్రారంభించండి"), "startRide")) +
+          button(t("Cancel ride", "రైడ్ రద్దు చేయండి"), "riderCancel", "btn-light"));
   },
 
   earnings() {
     const list = completed().filter(b => !date || day(when(b.completedAt)) === date);
-    return card(row("Today", total(since(0))) + row("Yesterday", total(since(1), since(0))) +
-      row("This week", total(week())) + row("This month", total(month())) + row("Total", total(new Date(0))) +
-      row("Cash rides", completed().filter(b => b.payment === "Cash").length) +
-      row("UPI rides", completed().filter(b => b.payment === "UPI" || b.payment === "Online").length) +
-      row("Commission deducted", money(completed().reduce((s, b) => s + (b.commission || 0), 0))) +
-      row("Settlements received", money(data.wallet.settled || 0))) +
-      card(`<div class="field"><label>Filter by date</label><input type="date" id="date" value="${date}"></div>`) +
-      (list.map(rideCard).join("") || empty("No rides", "Completed rides will appear here."));
+    return card(row(t("Today", "ఈరోజు"), total(since(0))) + row(t("Yesterday", "నిన్న"), total(since(1), since(0))) +
+      row(t("This week", "ఈ వారం"), total(week())) + row(t("This month", "ఈ నెల"), total(month())) + row(t("Total", "మొత్తం"), total(new Date(0))) +
+      row(t("Cash rides", "నగదు రైడ్స్"), completed().filter(b => b.payment === "Cash").length) +
+      row(t("UPI rides", "UPI రైడ్స్"), completed().filter(b => b.payment === "UPI" || b.payment === "Online").length) +
+      row(t("Commission %", "కమిషన్ %"), commissionPct + "%") +
+      row(t("Commission deducted", "కమిషన్ మొత్తం"), money(completed().reduce((s, b) => s + (b.commission || 0), 0)))) +
+      card(`<div class="field"><label>${t("Filter by date", "తేదీ వడపోత")}</label><input type="date" id="date" value="${date}"></div>`) +
+      (list.map(rideCard).join("") || empty(t("No rides", "రైడ్స్ లేవు"), t("Completed rides will appear here.", "పూర్తయిన రైడ్స్ ఇక్కడ కనిపిస్తాయి.")));
   },
 
   wallet() {
     const last = data.ledger.find(x => x.type === "payment");
-    return card(row("Pending commission", money(pending())) + row("Total commission", money(data.wallet.generated || 0)) +
-      row("Total paid", money(data.wallet.paid || 0)) + row("Last payment", last ? day(when(last.createdAt)) : "—")) +
-      (pending() >= 100 ? card("<strong>New rides are blocked until the balance is below ₹100.</strong>", "warn") : "") +
-      button("Pay Now", "pay") + button("Payment history", "history", "btn-light");
+    const upi = data.settings.upi || "";
+    return card(row(t("Pending commission", "పెండింగ్ కమిషన్"), money(pending())) +
+      row(t("Total commission", "మొత్తం కమిషన్"), money(data.wallet.generated || 0)) +
+      row(t("Total paid", "చెల్లించిన మొత్తం"), money(data.wallet.paid || 0)) +
+      row(t("Commission rate", "కమిషన్ శాతం"), commissionPct + "%") +
+      row(t("Last payment", "చివరి చెల్లింపు"), last ? day(when(last.createdAt)) : "—")) +
+      (pending() >= 100 ? card(`<strong>${t("New rides are blocked until the balance is below ₹100.", "బ్యాలెన్స్ ₹100 కంటే తక్కువయ్యే వరకు కొత్త రైడ్స్ బ్లాక్ చేయబడతాయి.")}</strong>`, "warn") : "") +
+      (upi && pending() > 0 ? link(`${t("Pay by UPI", "UPI ద్వారా చెల్లించండి")} (${money(pending())})`, `upi://pay?pa=${encodeURIComponent(upi)}&pn=RIDEZA&am=${pending()}&cu=INR`, "btn-primary") : "") +
+      (pending() > 0 ? `<form class="card" data-form="utr">
+        <strong>${t("Already paid? Submit UTR for fast approval", "ఇప్పటికే చెల్లించారా? UTR పంపండి")}</strong>
+        ${field("amount", t("Amount paid (₹)", "చెల్లించిన మొత్తం (₹)"), String(pending()))}
+        ${field("utr", t("UTR / Transaction ID (12 digits)", "UTR / లావాదేవీ ID"), "")}
+        <button class="btn btn-primary">${t("Submit Payment Proof", "చెల్లింపు రుజువు పంపండి")}</button>
+      </form>` : "") +
+      (data.payReqs.length ? card(`<strong>${t("Payment Requests", "చెల్లింపు అభ్యర్థనలు")}</strong>` +
+        data.payReqs.map(r => row(`${money(r.amount)} · UTR ${esc(r.utr)}`, esc(r.status))).join("")) : "") +
+      button(t("Payment history", "చెల్లింపు చరిత్ర"), "history", "btn-light");
   },
 
   payments: () => data.ledger.map(x => card(row(esc(x.type), money(x.amount || 0)) + row("Date", day(when(x.createdAt))))).join("")
@@ -263,34 +317,40 @@ const screens = {
   rides: () => data.bookings.map(rideCard).join("") || empty("No rides", "Your rides will appear here."),
 
   profile: () => card(`<strong>${esc(data.profile.name || "Rider partner")}</strong><p class="muted">${esc(riderPhone() || user.email || "")}</p>
-      <span class="badge">${data.driver.approved ? "Verified" : "Not verified"}</span>`) +
+      <span class="badge">${data.driver.approved ? t("Verified", "ధృవీకరించబడింది") : t("Not verified", "ధృవీకరించబడలేదు")}</span>`) +
     `<div class="menu">${MENU.map(([k]) => `<button data-go="${k}">${icon(k)}${title(k)}</button>`).join("")}</div>` +
-    button("Logout", "logout", "btn-light") + button("Delete Account", "delete", "btn-light"),
+    button(t("Logout", "లాగౌట్"), "logout", "btn-light") + button(t("Delete Account", "ఖాతా తొలగించండి"), "delete", "btn-light"),
 
-  personal: () => `<form class="card" data-form="profile">${field("name", "Full name", data.profile.name)}
-    ${field("phone", "Mobile number (10 digits)", cleanPhone(data.profile.phone || user.phoneNumber))}
-    ${field("city", "Current city", data.profile.city)}
-    ${field("upi", "UPI ID (for customer payments)", data.profile.upi)}
+  personal: () => `<form class="card" data-form="profile">${field("name", t("Full name", "పూర్తి పేరు"), data.profile.name)}
+    ${field("phone", t("Mobile number (10 digits)", "మొబైల్ నంబర్"), cleanPhone(data.profile.phone || user.phoneNumber))}
+    ${field("city", t("Current city", "నగరం"), data.profile.city)}
+    ${field("upi", t("UPI ID (for customer payments)", "UPI ID (కస్టమర్ చెల్లింపులకు)"), data.profile.upi)}
     <p class="muted" style="margin:-4px 0 10px">Example: 7093255198@ybl or name@oksbi</p>
-    <button class="btn btn-primary">Save</button></form>`,
+    <button class="btn btn-primary">${t("Save", "సేవ్ చేయండి")}</button></form>`,
 
   vehicle: () => `<form class="card" data-form="profile">
-    <div class="field"><label>Category</label><select name="vehicle">${["Bike", "Auto", "Car"].map(v => `<option ${data.profile.vehicle === v ? "selected" : ""}>${v}</option>`).join("")}</select></div>
-    ${field("number", "Registration number", data.profile.number)}${field("brand", "Brand and model", data.profile.brand)}
-    ${field("color", "Colour", data.profile.color)}<button class="btn btn-primary">Save</button></form>`,
+    <div class="field"><label>${t("Category", "వాహనం రకం")}</label><select name="vehicle">${["Bike", "Auto", "Car"].map(v => `<option ${data.profile.vehicle === v ? "selected" : ""}>${v}</option>`).join("")}</select></div>
+    ${field("number", t("Registration number", "రిజిస్ట్రేషన్ నంబర్"), data.profile.number)}${field("brand", t("Brand and model", "బ్రాండ్ & మోడల్"), data.profile.brand)}
+    ${field("color", t("Colour", "రంగు"), data.profile.color)}<button class="btn btn-primary">${t("Save", "సేవ్ చేయండి")}</button></form>`,
 
-  documents: () => card(`<p class="muted">Upload clear photos of your photo, driving licence, and vehicle RC for admin approval.</p>` +
-    DOCS.slice(0, 3).map(([k, name]) => row(name, esc(docStatus(k) === "Approved" ? "✓ Approved" : docStatus(k).startsWith("data:image") ? "Submitted" : docStatus(k)))).join("") +
-    button("Upload / Change Documents", "openDocs", "btn-primary")),
+  documents: () => card(`<p class="muted">${t("Upload clear photos of all 6 documents for admin approval.", "అడ్మిన్ ఆమోదం కోసం 6 పత్రాల స్పష్టమైన ఫోటోలు అప్‌లోడ్ చేయండి.")}</p>` +
+    DOCS.map(([k, , label]) => {
+      const ds = docState(k);
+      return row(label, esc(ds.status === "Approved" ? "✓ Approved" : ds.status === "Rejected" ? "✗ Rejected" : ds.status));
+    }).join("") +
+    button(t("Upload / Update Documents", "పత్రాలు అప్‌లోడ్ చేయండి"), "openDocs", "btn-primary")),
 
   verification: () => card(row("Admin approval", data.driver.approved ? "Approved" : "Pending") +
     row("Account", data.driver.suspended ? "Suspended" : data.driver.approved ? "Active" : "Not active") +
-    DOCS.map(([k, name]) => row(name, esc(docStatus(k).startsWith("data:image") ? "Submitted" : docStatus(k)))).join("")),
+    DOCS.map(([k, , label]) => {
+      const ds = docState(k);
+      return row(label, esc(ds.status + (ds.reason ? " (" + ds.reason + ")" : "")));
+    }).join("")),
 
   rating() {
     const list = ratedRides();
     const avg = avgRating();
-    return card(row("My rating", avg ? `★ ${avg} (${list.length} rating${list.length === 1 ? "" : "s"})` : "No ratings yet")) +
+    return card(row(t("My rating", "నా రేటింగ్"), avg ? `★ ${avg} (${list.length})` : t("No ratings yet", "ఇంకా రేటింగ్‌లు లేవు"))) +
       list.map(b => card(
         `<div class="split"><strong>${"★".repeat(Number(b.rating))}<span style="color:#d5d7e2">${"★".repeat(5 - Number(b.rating))}</span></strong><span class="badge">${b.rating}/5</span></div>` +
         `<p class="muted" style="margin-top:6px">${esc(b.pickup)} → ${esc(b.drop)} · ${money(b.fare)}</p>` +
@@ -322,12 +382,9 @@ const screens = {
   },
 
   settings: () => button("Language", "language", "btn-light") + button("Clear emergency contact", "clear", "btn-light"),
-
-  language: () => button("English", "en", "btn-light") + button("తెలుగు (menu titles)", "te", "btn-light"),
-
-  privacy: () => card("<strong>Privacy Policy</strong><p class='muted'>We store your Google account ID, name, mobile number, UPI ID, vehicle details, documents, and reports in Firebase. Your emergency contact stays on this phone. Location is used only when you go online or during an active ride.</p>"),
-
-  terms: () => card("<strong>Terms and Conditions</strong><p class='muted'>Riders must be adults with a valid licence and vehicle documents. Admin approval is required before taking rides. Commission (10%) is payable on completed rides.</p>")
+  language: () => button("English", "en", "btn-light") + button("తెలుగు", "te", "btn-light"),
+  privacy: () => card("<strong>Privacy Policy</strong><p class='muted'>We store your Google account ID, name, mobile number, UPI ID, vehicle details, documents, online status/location, and reports in Firebase.</p>"),
+  terms: () => card(`<strong>Terms and Conditions</strong><p class='muted'>Riders must be adults with valid licence and vehicle documents. Admin approval is required before taking rides. Commission (${commissionPct}%) is payable on completed rides.</p>`)
 };
 
 const current = () => screens[location.hash.slice(1)] ? location.hash.slice(1) : "home";
@@ -336,7 +393,7 @@ const go = (k) => location.hash = k;
 function render(force) {
   if (!user) return;
   if (!force && document.activeElement?.matches("#view input, #view textarea, #view select")) return;
-  if (blockReason()) online = false;
+  if (blockReason() && online) { online = false; pushOnlineStatus(false); }
   const tab = current();
   $("title").textContent = tab === "home" ? "RIDEZA" : title(tab);
   $("who").textContent = riderPhone() || user.email || "";
@@ -347,11 +404,11 @@ function render(force) {
 }
 
 function toggleOnline() {
-  if (online) { online = false; note = ""; return render(); }
+  if (online) { online = false; note = ""; pushOnlineStatus(false); return render(); }
   const reason = blockReason();
   if (reason) return alert(reason);
   navigator.geolocation.getCurrentPosition(
-    (pos) => { here = pos.coords; online = true; note = "Tap Live requests to see rides within 8 km"; render(); },
+    (pos) => { here = pos.coords; online = true; note = t(`Tap Live requests for rides within ${maxKm} km`, `${maxKm} కి.మీ. లోపల రైడ్స్ కోసం Live requests నొక్కండి`); pushOnlineStatus(true); render(); },
     () => alert("Allow location to go online."),
     { timeout: 10000 });
 }
@@ -376,8 +433,8 @@ async function removeAccount() {
   } catch (e) { alert("Could not delete: " + e.code); }
 }
 
-/* ===== Overlay Panels: Documents & Notifications (with UPI Pay) ===== */
-async function openDocsPanel() {
+/* ===== Overlay Panel: All 6 Documents (sub-collection, zero 1 MB limit!) ===== */
+function openDocsPanel() {
   if (!user) return alert("Login first");
   const box = document.createElement("div");
   box.style.cssText = "position:fixed;inset:0;z-index:2000;background:#f3f2fa;color:#1c1b29;padding:16px;overflow:auto";
@@ -388,22 +445,32 @@ async function openDocsPanel() {
   };
   addEl("button", "← Back", "border:0;border-radius:12px;padding:10px 16px;background:#fff;color:#5b3fd6;font-weight:700")
     .onclick = () => box.remove();
-  const head = addEl("div", "", "margin:14px 0;padding:22px;border-radius:20px;color:#fff;background:linear-gradient(135deg,#1c1b29,#5b3fd6)");
-  addEl("h2", "My documents", "margin:0 0 6px;color:#fff", head);
-  addEl("p", "Upload clear photos for admin approval", "margin:0;opacity:.85", head);
+  const head = addEl("div", "", "margin:14px 0;padding:20px;border-radius:20px;color:#fff;background:linear-gradient(135deg,#1c1b29,#5b3fd6)");
+  addEl("h2", "My documents (6)", "margin:0 0 6px;color:#fff", head);
+  addEl("p", "Upload clear photos. Each document is saved safely for admin review.", "margin:0;opacity:.85;font-size:13px", head);
 
-  for (const [key, ico, label] of [["photo", "🧑", "Your photo"], ["licence", "🪪", "Driving licence"], ["rc", "🛵", "Vehicle RC"]]) {
+  for (const [key, ico, label] of DOCS) {
+    const ds = docState(key);
+    const f = data.docFiles[key];
+    const approved = ds.status === "Approved";
+    const rejected = ds.status === "Rejected";
     const item = addEl("div", "", "background:#fff;border-radius:18px;padding:16px;margin:12px 0;box-shadow:0 4px 14px #5b3fd61a");
-    addEl("p", ico + "  " + label, "font-weight:700;font-size:17px;margin:0 0 10px", item);
-    const saved = data.docs[key];
-    const approved = saved === "Approved";
-    const status = addEl("span", approved ? "✓ Approved" : saved && String(saved).startsWith("data:image") ? "Submitted" : saved || "Not uploaded",
-      "display:inline-block;padding:5px 12px;border-radius:20px;font-size:13px;font-weight:700;background:" +
-      (approved ? "#e3f6ec;color:#16a05d" : "#fff4dc;color:#a86b00"), item);
+    addEl("p", ico + "  " + label, "font-weight:700;font-size:16px;margin:0 0 8px", item);
+    const status = addEl("span",
+      approved ? "✓ Approved" : rejected ? "✗ Rejected" : ds.status === "Submitted" ? "✓ Submitted" : "Not uploaded",
+      "display:inline-block;padding:5px 12px;border-radius:20px;font-size:12px;font-weight:700;background:" +
+      (approved ? "#e3f6ec;color:#16a05d" : rejected ? "#fdecef;color:#d93a4a" : "#fff4dc;color:#a86b00"), item);
+    if (rejected && ds.reason) {
+      addEl("p", "Reason: " + ds.reason, "color:#d93a4a;font-size:13px;font-weight:600;margin:8px 0 0", item);
+    }
+    if (f?.data && String(f.data).startsWith("data:image")) {
+      const img = addEl("img", "", "width:100%;max-height:150px;object-fit:cover;border-radius:12px;margin-top:10px", item);
+      img.src = f.data;
+    }
     if (approved) continue;
 
-    const pick = addEl("label", "", "display:block;margin-top:12px;padding:16px;text-align:center;border:2px dashed #5b3fd6;border-radius:14px;background:#f7f5ff;color:#5b3fd6;font-weight:700", item);
-    const text = addEl("span", saved ? "⬆ Change photo" : "⬆ Choose photo", "", pick);
+    const pick = addEl("label", "", "display:block;margin-top:12px;padding:14px;text-align:center;border:2px dashed #5b3fd6;border-radius:14px;background:#f7f5ff;color:#5b3fd6;font-weight:700", item);
+    const text = addEl("span", ds.hasImg ? "⬆ Change photo" : "⬆ Choose photo", "", pick);
     const input = addEl("input", "", "display:none", pick);
     input.type = "file";
     input.accept = "image/*";
@@ -412,12 +479,18 @@ async function openDocsPanel() {
       try {
         status.textContent = "Uploading...";
         const img = await createImageBitmap(input.files[0]);
-        const c = document.createElement("canvas"), s = Math.min(1, 700 / Math.max(img.width, img.height));
+        const c = document.createElement("canvas"), s = Math.min(1, 750 / Math.max(img.width, img.height));
         c.width = Math.round(img.width * s);
         c.height = Math.round(img.height * s);
         c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
-        await setDoc(doc(db, "driverDocuments", user.uid), { [key]: c.toDataURL("image/jpeg", 0.5) }, { merge: true });
+        const dataUrl = c.toDataURL("image/jpeg", 0.55);
+        await setDoc(doc(db, "driverDocuments", user.uid, "files", key), {
+          data: dataUrl, status: "Submitted", rejectReason: "", updatedAt: serverTimestamp()
+        });
+        await setDoc(doc(db, "driverDocuments", user.uid), { [key]: "Submitted" }, { merge: true });
         status.textContent = "✓ Submitted";
+        status.style.background = "#fff4dc";
+        status.style.color = "#a86b00";
         text.textContent = "⬆ Change photo";
       } catch (e) { status.textContent = "Upload failed: " + (e.code || e.message); }
     };
@@ -425,7 +498,8 @@ async function openDocsPanel() {
   document.body.appendChild(box);
 }
 
-async function openNotesPanel() {
+/* ===== Overlay Panel: Notifications & Commission Pay ===== */
+function openNotesPanel() {
   if (!user) return alert("Login first");
   markNotesSeen();
   const box = document.createElement("div");
@@ -440,18 +514,17 @@ async function openNotesPanel() {
   const head = addEl("div", "", "margin:14px 0;padding:20px;border-radius:20px;color:#fff;background:linear-gradient(135deg,#081030,#1d4ed8)");
   addEl("h2", "Notifications", "margin:0;color:#fff;font-size:22px", head);
 
-  try {
-    const upi = (await getDoc(doc(db, "settings", "app"))).data()?.upi;
-    const due = (await getDoc(doc(db, "driverWallets", user.uid))).data()?.pending || 0;
-    const payCard = addEl("div", "", "background:#fff;border-radius:18px;padding:16px;margin:10px 0;box-shadow:0 6px 18px #101e5014", box);
-    addEl("strong", "Commission due: ₹" + due, "display:block;font-size:16px", payCard);
-    if (upi && due > 0) {
-      const a = addEl("a", "Pay ₹" + due + " by UPI to " + upi,
-        "display:block;margin-top:10px;padding:12px;border-radius:12px;background:#1d4ed8;color:#fff;text-align:center;text-decoration:none;font-weight:700", payCard);
-      a.href = "upi://pay?pa=" + encodeURIComponent(upi) + "&pn=RIDEZA&am=" + due + "&cu=INR";
-    }
-  } catch (e) {
-    addEl("p", "Could not load commission info: " + (e.code || e.message), "color:#d63c48;font-size:13px");
+  const upi = data.settings.upi;
+  const due = pending();
+  const payCard = addEl("div", "", "background:#fff;border-radius:18px;padding:16px;margin:10px 0;box-shadow:0 6px 18px #101e5014", box);
+  addEl("strong", "Commission due: ₹" + due, "display:block;font-size:16px", payCard);
+  if (upi && due > 0) {
+    const a = addEl("a", "Pay ₹" + due + " by UPI to " + upi,
+      "display:block;margin-top:10px;padding:12px;border-radius:12px;background:#1d4ed8;color:#fff;text-align:center;text-decoration:none;font-weight:700", payCard);
+    a.href = "upi://pay?pa=" + encodeURIComponent(upi) + "&pn=RIDEZA&am=" + due + "&cu=INR";
+    const w = addEl("button", "Already paid? Submit UTR in Wallet",
+      "display:block;width:100%;margin-top:8px;padding:11px;border:0;border-radius:12px;background:#e6ecfb;color:#142766;font-weight:700", payCard);
+    w.onclick = () => { box.remove(); go("wallet"); };
   }
 
   const list = allNotes();
@@ -472,17 +545,29 @@ const actions = {
   online: toggleOnline,
   share: shareDetails,
   openDocs: openDocsPanel,
-  pay: openNotesPanel,
+  pay: () => go("wallet"),
   history: () => go("payments"),
   support: () => go("help"),
   language: () => go("language"),
   en: () => { keep("lang", "en"); render(); },
   te: () => { keep("lang", "te"); render(); },
   clear: () => { keep("contact", {}); alert("Cleared"); },
-  logout: () => signOut(auth),
+  logout: () => { pushOnlineStatus(false); signOut(auth); },
   delete: removeAccount,
   startRide: () => save(active(), { status: "Ride started", otp: $("rideOtp").value.trim(), startedAt: serverTimestamp() })
     .catch(() => alert("Wrong OTP. Ask the customer again.")),
+  riderCancel() {
+    const b = active();
+    if (!b || b.status !== "Rider assigned") return;
+    const choice = prompt("Reason for cancelling:\n1. Customer not answering\n2. Vehicle breakdown\n3. Pickup too far / traffic\n4. Wrong pickup location\n5. Other\n(Type number or reason)");
+    if (!choice) return;
+    const idx = Number(choice) - 1;
+    const reason = (idx >= 0 && idx < RIDER_CANCEL_REASONS.length) ? RIDER_CANCEL_REASONS[idx] : choice.trim().slice(0, 150);
+    if (reason.length < 2) return;
+    save(b, { status: "Cancelled", cancelReason: reason, cancelledBy: "rider" })
+      .then(() => alert("Ride cancelled"))
+      .catch(e => alert("Could not cancel: " + e.code));
+  },
   finishRide() {
     const b = active();
     if (!b) return;
@@ -490,7 +575,7 @@ const actions = {
       ? "Did you receive ₹" + b.fare + " in your UPI app / bank account?"
       : "Reached the drop and collected cash?";
     if (!confirm(msg)) return;
-    const commission = Math.round(b.fare * 0.1);
+    const commission = Math.round(b.fare * commissionPct / 100);
     const batch = writeBatch(db);
     batch.set(doc(db, "bookings", b.id),
       { status: "Completed", completedAt: serverTimestamp(), commission }, { merge: true });
@@ -542,6 +627,19 @@ document.addEventListener("submit", async (e) => {
       }
       await setDoc(doc(db, "users", user.uid), values, { merge: true });
     }
+    if (kind === "utr") {
+      const amount = Number(values.amount);
+      const utr = String(values.utr || "").trim();
+      if (!(amount > 0)) return alert("Enter a valid amount.");
+      if (utr.length < 6 || utr.length > 30) return alert("Enter a valid UTR / Transaction ID.");
+      await addDoc(collection(db, "paymentRequests"), {
+        driverId: user.uid, amount, utr, status: "Pending", createdAt: serverTimestamp()
+      });
+      e.target.reset();
+      alert("Payment proof sent! Admin will verify and approve soon.");
+      render(true);
+      return;
+    }
     if (kind === "support") await addDoc(collection(db, "supportTickets"), { uid: user.uid, text: values.text.trim(), createdAt: serverTimestamp() });
     alert(kind === "support" ? "Report sent" : "Saved");
     if (kind === "support") e.target.reset();
@@ -550,12 +648,10 @@ document.addEventListener("submit", async (e) => {
   } catch (err) { alert("Could not save: " + err.code); }
 });
 
-/* ===== New ride alert (matching vehicle + within 8 km + approved + due < ₹100) ===== */
+/* ===== New ride alert (matching vehicle + within maxKm + approved + due < ₹100) ===== */
 function listenAlerts() {
   if (!user || !data.driver.approved || data.driver.suspended) {
-    stopAlerts?.();
-    stopAlerts = null;
-    return;
+    stopAlerts?.(); stopAlerts = null; return;
   }
   if (stopAlerts) return;
   stopAlerts = onSnapshot(query(collection(db, "bookings"), where("status", "==", "Searching")), (s) => {
@@ -567,14 +663,12 @@ function listenAlerts() {
       if (pending() >= 100 || active()) return;
       if (!data.profile.vehicle || b.vehicle !== data.profile.vehicle) return;
       const km = away(b.pickupPoint);
-      if (km > MAX_KM) return;
+      if (km > maxKm) return;
 
       alerted.add(c.doc.id);
       navigator.vibrate?.([400, 150, 400]);
       if (Notification?.permission === "granted") {
-        try {
-          new Notification(`New ${b.vehicle} ride · ₹${b.fare}`, { body: `${km.toFixed(1)} km away · Tap to open` });
-        } catch {}
+        try { new Notification(`New ${b.vehicle} ride · ₹${b.fare}`, { body: `${km.toFixed(1)} km away · Tap to open` }); } catch {}
       }
       document.getElementById("rz-ride-alert")?.remove();
       const box = document.createElement("div");
@@ -593,6 +687,13 @@ function listen() {
   unsubs = [];
   const fail = (e) => { note = "Database error: " + e.code; render(); };
 
+  unsubs.push(onSnapshot(doc(db, "settings", "app"), s => {
+    data.settings = s.data() || {};
+    if (Number(data.settings.maxKm) > 0) maxKm = Number(data.settings.maxKm);
+    if (data.settings.commissionPct != null && Number(data.settings.commissionPct) >= 0) commissionPct = Number(data.settings.commissionPct);
+    render();
+  }, () => {}));
+
   [["drivers", "driver"], ["driverDocuments", "docs"], ["driverWallets", "wallet"], ["users", "profile"]]
     .forEach(([name, key]) => {
       unsubs.push(onSnapshot(doc(db, name, user.uid), s => {
@@ -602,7 +703,12 @@ function listen() {
       }, fail));
     });
 
-  [["bookings", "bookings"], ["commissionLedger", "ledger"], ["notifications", "notifications"]]
+  unsubs.push(onSnapshot(collection(db, "driverDocuments", user.uid, "files"), s => {
+    data.docFiles = Object.fromEntries(s.docs.map(d => [d.id, d.data()]));
+    render();
+  }, () => {}));
+
+  [["bookings", "bookings"], ["commissionLedger", "ledger"], ["notifications", "notifications"], ["paymentRequests", "payReqs"]]
     .forEach(([name, key]) => {
       unsubs.push(onSnapshot(query(collection(db, name), where("driverId", "==", user.uid)), s => {
         data[key] = s.docs.map(d => ({ id: d.id, ...d.data() }))
@@ -618,10 +724,14 @@ function listen() {
   }, () => {}));
 }
 
-/* ===== Track GPS (for 8 km alerts + sending rider location during active ride) ===== */
+/* ===== Track GPS (8 km alerts + Admin Live Map + live riderLoc during active ride) ===== */
 if (navigator.geolocation) {
   navigator.geolocation.watchPosition((pos) => {
     here = pos.coords;
+    if (online && Date.now() - statusSentAt >= 15000) {
+      statusSentAt = Date.now();
+      pushOnlineStatus(true);
+    }
     const b = active();
     if (!b || !["Rider assigned", "Ride started"].includes(b.status) || Date.now() - sentAt < 10000) return;
     sentAt = Date.now();
