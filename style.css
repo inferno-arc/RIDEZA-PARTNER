@@ -1,0 +1,42 @@
+@import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;600;700;800&display=swap');
+
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+[hidden]{display:none!important}
+body{font-family:'Plus Jakarta Sans',system-ui,sans-serif;color:#101936;line-height:1.5;min-height:100vh;
+  background:linear-gradient(160deg,#081030,#142766 70%,#1d4ed8) top/100% 240px no-repeat,#f2f5fc}
+#app{max-width:480px;margin:auto;animation:in .45s ease}
+h2{color:#fff;font-size:24px;font-weight:800;letter-spacing:-.3px}
+h3{font-size:16px}
+#who{color:#b9c8ff;font-size:13px;margin-bottom:16px}
+
+.brand-mark{display:grid;place-items:center;width:58px;height:58px;border-radius:18px;
+  background:#fff;color:#1d4ed8;font-size:28px;font-weight:800;box-shadow:0 10px 30px rgba(0,0,0,.3)}
+
+#phone-box,#otp-box,#home-box,.card,.empty{background:#fff;border-radius:22px;padding:20px;
+  margin-bottom:14px;box-shadow:0 12px 32px rgba(16,30,80,.12)}
+.card strong{font-size:15px}
+.card>strong{display:block;margin-bottom:6px}
+.row{display:flex;justify-content:space-between;gap:12px;padding:11px 0;font-size:14px;color:#66708f}
+.row+.row{border-top:1px solid #edf0f8}
+.row strong{color:#101936}
+.empty{text-align:center;padding:40px 20px}
+.empty p{color:#66708f;font-size:13px}
+
+.field{margin-bottom:12px}
+.field label{display:block;font-size:12px;font-weight:700;color:#66708f;margin-bottom:6px}
+.field input{width:100%;padding:16px;font:600 18px inherit;letter-spacing:1px;outline:0;
+  border:1.5px solid #dfe4f2;border-radius:15px;background:#f8f9fe}
+.field input:focus{border-color:#2563eb;box-shadow:0 0 0 4px #dbe6ff;background:#fff}
+
+.btn{display:block;width:100%;margin-top:10px;padding:16px;border:0;border-radius:15px;
+  font-family:inherit;font-size:15px;font-weight:700;text-align:center;text-decoration:none;cursor:pointer;transition:.15s}
+.btn:active{transform:scale(.97)}
+.btn:disabled{opacity:.5}
+.btn-primary{color:#fff;background:linear-gradient(135deg,#3b82f6,#1e3fae);box-shadow:0 10px 22px rgba(37,99,235,.35)}
+.btn-light{color:#142766;background:#e6ecfb}
+
+.badge{display:inline-block;margin-bottom:8px;padding:5px 12px;border-radius:30px;
+  background:#e0e9ff;color:#1d4ed8;font-size:11px;font-weight:800}
+.error{color:#d63c48;font-size:13px;text-align:center;margin:12px 0}
+.version{text-align:center;color:#66708f;font-size:12px}
+@keyframes in{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
