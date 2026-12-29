@@ -1,12 +1,29 @@
 import { auth } from "./firebase.js";
 import { onAuthStateChanged, signOut, deleteUser }
   from "https://www.gstatic.com/firebasejs/13.5.1/firebase-auth.js";
-import { getFirestore, doc, collection, query, where, onSnapshot, setDoc, addDoc, deleteDoc, serverTimestamp, writeBatch as walletBatch, increment as add }
-  from "https://www.gstatic.com/firebasejs/13.5.1/firebase-firestore.js";
+import {
+  getFirestore,
+  doc,
+  getDoc,
+  collection,
+  query,
+  where,
+  onSnapshot,
+  setDoc,
+  addDoc,
+  deleteDoc,
+  serverTimestamp,
+  writeBatch,
+  increment
+} from "https://www.gstatic.com/firebasejs/13.5.1/firebase-firestore.js";
+
+const MAX_KM = 8;
+const EXPIRE_MS = 600000;
+const WA = "917093255198", TG = "RidezaSupport";
 
 const db = getFirestore(auth.app);
 const $ = (id) => document.getElementById(id);
-const esc = (t) => String(t ?? "").replace(/[&<>"']/g, c => "&#" + c.charCodeAt(0) + ";");
+const esc = (t) => String(t ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
 const local = (k, d) => { try { return JSON.parse(localStorage.getItem("rzr_" + k)) ?? d; } catch { return d; } };
 const keep = (k, v) => localStorage.setItem("rzr_" + k, JSON.stringify(v));
 const cleanPhone = (v) => {
@@ -14,9 +31,13 @@ const cleanPhone = (v) => {
   return /^[6-9]\d{9}$/.test(d) ? d : "";
 };
 
-let user, online = false, note = "", date = "";
-const data = { driver: {}, docs: {}, wallet: {}, profile: {}, bookings: [], ledger: [], notifications: [] };
+let user = null, online = false, note = "", date = "";
+let here = null, sentAt = 0, rLatest = 0;
+let contact = {}, contactId = "", sentId = "", sentUpiId = "";
+let unsubs = [], stopAlerts = null;
+const alerted = new Set();
 const picked = {};
+const data = { driver: {}, docs: {}, wallet: {}, profile: {}, bookings: [], ledger: [], notifications: [], messages: [] };
 const riderPhone = () => data.profile.phone || user?.phoneNumber || "";
 
 const DOCS = [
@@ -54,7 +75,7 @@ const empty = (h, p) => `<div class="empty"><h3>${h}</h3><p>${p}</p></div>`;
 const button = (text, act, cls = "btn-primary") => `<button class="btn ${cls}" data-act="${act}">${text}</button>`;
 const link = (text, href, cls = "btn-light") => `<a class="btn ${cls}" href="${href}">${text}</a>`;
 const field = (name, label, value) => `<div class="field"><label>${label}</label><input name="${name}" maxlength="60" value="${esc(value)}"></div>`;
-const money = (n) => "₹" + Math.round(n * 100) / 100;
+const money = (n) => "₹" + Math.round((Number(n) || 0) * 100) / 100;
 
 const when = (t) => t?.toDate ? t.toDate() : null;
 const day = (d) => d ? d.toLocaleDateString("en-CA") : "";
@@ -62,6 +83,24 @@ const completed = () => data.bookings.filter(b => b.status === "Completed");
 const share = (b) => (b.fare || 0) - (b.commission || 0);
 const pending = () => data.wallet.pending || 0;
 const docStatus = (k) => data.docs[k] || "Not uploaded";
+const active = () => data.bookings.find(b => !["Completed", "Cancelled"].includes(b.status));
+const save = (b, values) => setDoc(doc(db, "bookings", b.id), values, { merge: true });
+
+/* ===== Rating calculated from real bookings ===== */
+const ratedRides = () => data.bookings.filter(b => Number(b.rating) >= 1 && Number(b.rating) <= 5);
+function avgRating() {
+  const list = ratedRides();
+  if (list.length) return (list.reduce((s, b) => s + Number(b.rating), 0) / list.length).toFixed(1);
+  return data.driver.rating ? String(data.driver.rating) : "";
+}
+
+function away(p) {
+  if (!here || p?.lat == null || p?.lng == null) return Infinity;
+  const r = Math.PI / 180;
+  const h = Math.sin((p.lat - here.latitude) * r / 2) ** 2 +
+    Math.cos(here.latitude * r) * Math.cos(p.lat * r) * Math.sin((p.lng - here.longitude) * r / 2) ** 2;
+  return 12742 * Math.asin(Math.sqrt(h));
+}
 
 function since(days) {
   const d = new Date();
@@ -77,7 +116,6 @@ function total(from, to) {
 }
 const week = () => since((new Date().getDay() + 6) % 7);
 const month = () => since(new Date().getDate() - 1);
-const active = () => data.bookings.find(b => !["Completed", "Cancelled"].includes(b.status));
 
 function blockReason() {
   if (data.driver.suspended) return "Your account is suspended.";
@@ -88,42 +126,115 @@ function blockReason() {
   return "";
 }
 
+/* ===== Notification red dot (messages + notifications) ===== */
+function allNotes() {
+  const fromMsgs = data.messages.map(m => ({ title: "RIDEZA", text: m.text || "", sec: m.createdAt?.seconds || 0 }));
+  const fromNotes = data.notifications.map(n => ({ title: n.title || "RIDEZA", text: n.text || "", sec: n.createdAt?.seconds || 0 }));
+  const merged = [...fromMsgs, ...fromNotes].sort((a, b) => b.sec - a.sec);
+  // Deduplicate entries written to both collections at the same time
+  const seen = new Set();
+  return merged.filter(n => {
+    const key = n.text + "|" + Math.floor(n.sec / 5);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+function paintBellDot() {
+  const unread = rLatest > Number(localStorage.getItem("rSeen") || 0);
+  document.querySelectorAll('[data-go="notifications"]').forEach(el => {
+    const dot = el.querySelector(".rDot");
+    if (unread && !dot) {
+      el.style.position = "relative";
+      const s = document.createElement("span");
+      s.className = "rDot";
+      const inHeader = el.classList.contains("round");
+      s.style.cssText = inHeader
+        ? "position:absolute;top:5px;right:5px;width:11px;height:11px;border-radius:50%;background:#ff2d3d;box-shadow:0 0 0 2px #142766"
+        : "margin-left:auto;width:10px;height:10px;border-radius:50%;background:#ff2d3d;flex-shrink:0";
+      el.appendChild(s);
+    } else if (!unread && dot) {
+      dot.remove();
+    }
+  });
+}
+
+function updateLatestNote() {
+  rLatest = Math.max(0, ...allNotes().map(n => n.sec || 0));
+  paintBellDot();
+}
+
+function markNotesSeen() {
+  localStorage.setItem("rSeen", String(rLatest));
+  paintBellDot();
+}
+
 const rideCard = (b) => card(
   `<span class="badge">${esc(b.status)}</span>` +
   row("Booking ID", esc(b.id)) + row("Pickup", esc(b.pickup)) + row("Drop", esc(b.drop)) +
   row("Gross fare", money(b.fare || 0)) + row("Commission", money(b.commission || 0)) +
   row("Your earning", money(share(b))) + row("Payment", esc(b.payment)) +
+  (b.rating ? row("Customer rating", "★".repeat(Number(b.rating)) + " (" + b.rating + "/5)") : "") +
   row("Payout", esc(b.payout || (b.payment === "Cash" ? "Cash with you" : "UPI direct to you"))));
 
 const screens = {
   home() {
     const reason = blockReason();
+    const avg = avgRating();
     const tiles = ["requests", "earnings", "wallet", "documents", "safety", "profile"];
     return card(`<div class="split"><div><strong>${online ? "You're online" : "You're offline"}</strong>
         <div class="muted">${esc(note || reason || "Ready to go online")}</div></div>
         <button class="switch ${online ? "on" : ""}" data-act="online" aria-label="Online"><i></i></button></div>`) +
       (pending() >= 100 ? card(`<strong>Payment due: ${money(pending())}</strong>${button("Pay Now", "pay")}`, "warn") : "") +
       `<div class="grid">${[
-        ["Today's earnings", total(since(0))], ["Today's rides", completed().filter(b => day(when(b.completedAt)) === day(new Date())).length],
-        ["This week", total(week())], ["This month", total(month())],
-        ["Total rides", completed().length], ["Pending commission", money(pending())],
-        ["Rating", data.driver.rating || "—"], ["Status", data.driver.approved ? "Verified" : "Pending"]
+        ["Today's earnings", total(since(0))],
+        ["Today's rides", completed().filter(b => day(when(b.completedAt)) === day(new Date())).length],
+        ["This week", total(week())],
+        ["This month", total(month())],
+        ["Total rides", completed().length],
+        ["Pending commission", money(pending())],
+        ["Rating", avg ? "★ " + avg : "—"],
+        ["Status", data.driver.approved ? "Verified" : "Pending"]
       ].map(([a, b]) => card(`<b>${b}</b><span class="muted">${a}</span>`)).join("")}</div>
       <div class="grid">${tiles.map(k => `<button class="card tile" data-go="${k}">${icon(k)}<div><strong>${title(k)}</strong></div></button>`).join("")}</div>`;
   },
 
   requests() {
     const b = active();
-    if (!b) return empty("No ride requests", "Accepted rides appear here. Tap Live requests for new bookings.");
-    const maps = (p, name) => "https://www.google.com/maps/dir/?api=1&destination=" +
-      (p ? p.lat + "," + p.lng : encodeURIComponent(name));
-    return card(`<span class="badge">${esc(b.status)}</span>` +
-      row("Booking ID", esc(b.id)) + row("Customer", esc(b.customerName || "—")) +
-      row("Pickup", esc(b.pickup)) + row("Drop", esc(b.drop)) + row("Payment", esc(b.payment))) +
-      link("Navigate to pickup", maps(b.pickupPoint, b.pickup), "btn-primary") +
-      link("Navigate to drop", maps(b.dropPoint, b.drop)) +
-      (b.customerPhone ? link("Call customer", "tel:" + esc(b.customerPhone)) : "") +
-      button("Share ride details", "share", "btn-light") + button("Report customer", "support", "btn-light");
+    if (!b) return empty("No active ride", "Tap Live requests for new bookings within 8 km.");
+    if (contactId !== b.id) {
+      contactId = b.id; contact = {};
+      onSnapshot(doc(db, "bookingContact", b.id), s => { contact = s.data() || {}; render(); }, () => {});
+    }
+    const phone = riderPhone();
+    if (!b.driverPhone && phone && sentId !== b.id) {
+      sentId = b.id;
+      save(b, {
+        driverName: data.profile.name || "Rider",
+        driverPhone: phone,
+        vehicleName: data.profile.brand || b.vehicle,
+        vehicleNumber: data.profile.number || "",
+        driverUpi: data.profile.upi || ""
+      }).catch(e => alert("Could not send your details: " + e.code));
+    } else if (b.status === "Rider assigned" && !b.driverUpi && data.profile.upi && sentUpiId !== b.id) {
+      sentUpiId = b.id;
+      save(b, { driverUpi: data.profile.upi }).catch(() => {});
+    }
+    const started = b.status === "Ride started";
+    const isUpi = b.payment === "UPI";
+    const p = started ? b.dropPoint : b.pickupPoint;
+    return card(`<span class="badge">${esc(b.status)} · ${esc(b.payment || "Cash")}</span>` +
+        row("Customer", esc(contact.name || "Customer")) + row("Mobile", esc(contact.phone || "Not given")) +
+        row("Pickup", esc(b.pickup)) + row("Drop", esc(b.drop)) +
+        row(isUpi ? "Collect via UPI" : "Collect cash", money(b.fare))) +
+      (!phone ? card("<strong>Add your mobile number</strong><p class='muted'>Open Profile → Personal Information so the customer can call you.</p>", "warn") : "") +
+      (isUpi && !data.profile.upi ? card("<strong>Add your UPI ID</strong><p class='muted'>Open Profile → Personal Information to add your UPI ID, or collect cash.</p>", "warn") : "") +
+      (isUpi && started ? card("<strong>Verify UPI payment</strong><p class='muted'>Confirm " + money(b.fare) + " arrived in your UPI app / bank SMS before completing the ride.</p>") : "") +
+      link(started ? "Go to drop" : "Go to customer", "https://www.google.com/maps/dir/?api=1&destination=" + p.lat + "," + p.lng, "btn-primary") +
+      (contact.phone ? link("Call customer", "tel:+91" + esc(contact.phone)) : "") +
+      (started ? button("Complete ride", "finishRide")
+        : card(`<div class="field"><label>Customer OTP</label><input id="rideOtp" type="tel" maxlength="4" placeholder="4-digit OTP"></div>` + button("Start ride", "startRide")));
   },
 
   earnings() {
@@ -168,21 +279,35 @@ const screens = {
     ${field("number", "Registration number", data.profile.number)}${field("brand", "Brand and model", data.profile.brand)}
     ${field("color", "Colour", data.profile.color)}<button class="btn btn-primary">Save</button></form>`,
 
-  documents: () => card(`<p class="muted">Use only a <b>masked</b> Aadhaar (first 8 digits hidden). JPG, PNG or PDF up to 5 MB. Files are only previewed here. Secure upload is not set up yet, so nothing is sent or saved.</p>`) +
-    DOCS.map(([k, name]) => card(`<div class="split"><strong>${name}</strong><span class="badge">${esc(docStatus(k))}</span></div>
-      ${picked[k] ? `<p class="muted">Selected: ${esc(picked[k].name)} (not uploaded)</p>` + (picked[k].url ? `<img class="thumb" src="${picked[k].url}" alt="">` : "") : ""}
-      <label class="btn btn-light">${picked[k] ? "Change file" : "Choose file"}<input type="file" data-doc="${k}" accept="image/jpeg,image/png,application/pdf" hidden></label>`)).join(""),
+  documents: () => card(`<p class="muted">Upload clear photos of your photo, driving licence, and vehicle RC for admin approval.</p>` +
+    DOCS.slice(0, 3).map(([k, name]) => row(name, esc(docStatus(k) === "Approved" ? "✓ Approved" : docStatus(k).startsWith("data:image") ? "Submitted" : docStatus(k)))).join("") +
+    button("Upload / Change Documents", "openDocs", "btn-primary")),
 
   verification: () => card(row("Admin approval", data.driver.approved ? "Approved" : "Pending") +
     row("Account", data.driver.suspended ? "Suspended" : data.driver.approved ? "Active" : "Not active") +
-    DOCS.map(([k, name]) => row(name, esc(docStatus(k)))).join("")),
+    DOCS.map(([k, name]) => row(name, esc(docStatus(k).startsWith("data:image") ? "Submitted" : docStatus(k)))).join("")),
 
-  rating: () => card(row("My rating", data.driver.rating || "No ratings yet")),
+  rating() {
+    const list = ratedRides();
+    const avg = avgRating();
+    return card(row("My rating", avg ? `★ ${avg} (${list.length} rating${list.length === 1 ? "" : "s"})` : "No ratings yet")) +
+      list.map(b => card(
+        `<div class="split"><strong>${"★".repeat(Number(b.rating))}<span style="color:#d5d7e2">${"★".repeat(5 - Number(b.rating))}</span></strong><span class="badge">${b.rating}/5</span></div>` +
+        `<p class="muted" style="margin-top:6px">${esc(b.pickup)} → ${esc(b.drop)} · ${money(b.fare)}</p>` +
+        `<p class="muted">${day(when(b.completedAt || b.createdAt))}</p>`
+      )).join("");
+  },
 
-  notifications: () => data.notifications.map(n => card(`<strong>${esc(n.title)}</strong><p class="muted">${esc(n.text)}</p>`)).join("")
-    || empty("No notifications", "Push notifications are not set up yet."),
+  notifications() {
+    markNotesSeen();
+    const list = allNotes();
+    return list.map(n => card(`<strong>${esc(n.title)}</strong><p class="muted">${esc(n.text)}</p>`)).join("")
+      || empty("No notifications", "Admin messages and updates will appear here.");
+  },
 
-  help: () => card("<strong>Ride blocked?</strong><p class='muted'>Check approval, documents and pending commission.</p>") +
+  help: () => link("WhatsApp support", "https://wa.me/" + WA, "btn-primary") +
+    link("Telegram support", "https://t.me/" + TG) +
+    card("<strong>Ride blocked?</strong><p class='muted'>Check approval, documents and pending commission.</p>") +
     `<form class="card" data-form="support"><div class="field"><label>Report an issue or a customer</label>
     <textarea name="text" rows="5" maxlength="500" required></textarea></div><button class="btn btn-primary">Send report</button></form>`,
 
@@ -218,6 +343,7 @@ function render(force) {
   $("view").innerHTML = screens[tab]();
   $("nav").innerHTML = ["home", "requests", "earnings", "wallet", "profile"]
     .map(k => `<button data-go="${k}" class="${k === tab ? "on" : ""}">${icon(k)}${title(k)}</button>`).join("");
+  paintBellDot();
 }
 
 function toggleOnline() {
@@ -225,7 +351,7 @@ function toggleOnline() {
   const reason = blockReason();
   if (reason) return alert(reason);
   navigator.geolocation.getCurrentPosition(
-    () => { online = true; note = "Tap Live requests to see new bookings"; render(); },
+    (pos) => { here = pos.coords; online = true; note = "Tap Live requests to see rides within 8 km"; render(); },
     () => alert("Allow location to go online."),
     { timeout: 10000 });
 }
@@ -250,10 +376,103 @@ async function removeAccount() {
   } catch (e) { alert("Could not delete: " + e.code); }
 }
 
+/* ===== Overlay Panels: Documents & Notifications (with UPI Pay) ===== */
+async function openDocsPanel() {
+  if (!user) return alert("Login first");
+  const box = document.createElement("div");
+  box.style.cssText = "position:fixed;inset:0;z-index:2000;background:#f3f2fa;color:#1c1b29;padding:16px;overflow:auto";
+  const addEl = (tag, text, css, parent = box) => {
+    const el = Object.assign(document.createElement(tag), { textContent: text });
+    el.style.cssText = css;
+    return parent.appendChild(el);
+  };
+  addEl("button", "← Back", "border:0;border-radius:12px;padding:10px 16px;background:#fff;color:#5b3fd6;font-weight:700")
+    .onclick = () => box.remove();
+  const head = addEl("div", "", "margin:14px 0;padding:22px;border-radius:20px;color:#fff;background:linear-gradient(135deg,#1c1b29,#5b3fd6)");
+  addEl("h2", "My documents", "margin:0 0 6px;color:#fff", head);
+  addEl("p", "Upload clear photos for admin approval", "margin:0;opacity:.85", head);
+
+  for (const [key, ico, label] of [["photo", "🧑", "Your photo"], ["licence", "🪪", "Driving licence"], ["rc", "🛵", "Vehicle RC"]]) {
+    const item = addEl("div", "", "background:#fff;border-radius:18px;padding:16px;margin:12px 0;box-shadow:0 4px 14px #5b3fd61a");
+    addEl("p", ico + "  " + label, "font-weight:700;font-size:17px;margin:0 0 10px", item);
+    const saved = data.docs[key];
+    const approved = saved === "Approved";
+    const status = addEl("span", approved ? "✓ Approved" : saved && String(saved).startsWith("data:image") ? "Submitted" : saved || "Not uploaded",
+      "display:inline-block;padding:5px 12px;border-radius:20px;font-size:13px;font-weight:700;background:" +
+      (approved ? "#e3f6ec;color:#16a05d" : "#fff4dc;color:#a86b00"), item);
+    if (approved) continue;
+
+    const pick = addEl("label", "", "display:block;margin-top:12px;padding:16px;text-align:center;border:2px dashed #5b3fd6;border-radius:14px;background:#f7f5ff;color:#5b3fd6;font-weight:700", item);
+    const text = addEl("span", saved ? "⬆ Change photo" : "⬆ Choose photo", "", pick);
+    const input = addEl("input", "", "display:none", pick);
+    input.type = "file";
+    input.accept = "image/*";
+    input.onchange = async () => {
+      if (!input.files[0]) return;
+      try {
+        status.textContent = "Uploading...";
+        const img = await createImageBitmap(input.files[0]);
+        const c = document.createElement("canvas"), s = Math.min(1, 700 / Math.max(img.width, img.height));
+        c.width = Math.round(img.width * s);
+        c.height = Math.round(img.height * s);
+        c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+        await setDoc(doc(db, "driverDocuments", user.uid), { [key]: c.toDataURL("image/jpeg", 0.5) }, { merge: true });
+        status.textContent = "✓ Submitted";
+        text.textContent = "⬆ Change photo";
+      } catch (e) { status.textContent = "Upload failed: " + (e.code || e.message); }
+    };
+  }
+  document.body.appendChild(box);
+}
+
+async function openNotesPanel() {
+  if (!user) return alert("Login first");
+  markNotesSeen();
+  const box = document.createElement("div");
+  box.style.cssText = "position:fixed;inset:0;z-index:2000;background:#f2f5fc;color:#101936;padding:16px;overflow:auto";
+  const addEl = (tag, text, css, parent = box) => {
+    const el = Object.assign(document.createElement(tag), { textContent: text });
+    el.style.cssText = css;
+    return parent.appendChild(el);
+  };
+  addEl("button", "← Back", "border:0;border-radius:12px;padding:10px 16px;background:#fff;color:#1d4ed8;font-weight:700;box-shadow:0 2px 8px #0001")
+    .onclick = () => box.remove();
+  const head = addEl("div", "", "margin:14px 0;padding:20px;border-radius:20px;color:#fff;background:linear-gradient(135deg,#081030,#1d4ed8)");
+  addEl("h2", "Notifications", "margin:0;color:#fff;font-size:22px", head);
+
+  try {
+    const upi = (await getDoc(doc(db, "settings", "app"))).data()?.upi;
+    const due = (await getDoc(doc(db, "driverWallets", user.uid))).data()?.pending || 0;
+    const payCard = addEl("div", "", "background:#fff;border-radius:18px;padding:16px;margin:10px 0;box-shadow:0 6px 18px #101e5014", box);
+    addEl("strong", "Commission due: ₹" + due, "display:block;font-size:16px", payCard);
+    if (upi && due > 0) {
+      const a = addEl("a", "Pay ₹" + due + " by UPI to " + upi,
+        "display:block;margin-top:10px;padding:12px;border-radius:12px;background:#1d4ed8;color:#fff;text-align:center;text-decoration:none;font-weight:700", payCard);
+      a.href = "upi://pay?pa=" + encodeURIComponent(upi) + "&pn=RIDEZA&am=" + due + "&cu=INR";
+    }
+  } catch (e) {
+    addEl("p", "Could not load commission info: " + (e.code || e.message), "color:#d63c48;font-size:13px");
+  }
+
+  const list = allNotes();
+  if (!list.length) {
+    addEl("div", "No notifications yet", "background:#fff;border-radius:18px;padding:26px;text-align:center;color:#66708f;margin-top:10px");
+  } else {
+    list.forEach(n => {
+      const c = addEl("div", "", "background:#fff;border-radius:16px;padding:14px 16px;margin:10px 0;box-shadow:0 4px 14px #101e5010");
+      addEl("strong", n.title, "display:block;font-size:14px;color:#1d4ed8;margin-bottom:4px", c);
+      addEl("p", n.text, "margin:0;font-size:14px;color:#101936", c);
+    });
+  }
+  document.body.appendChild(box);
+}
+
+/* ===== Actions ===== */
 const actions = {
   online: toggleOnline,
   share: shareDetails,
-  pay: () => alert("Tap the bell icon at the top to see your commission due and UPI link."),
+  openDocs: openDocsPanel,
+  pay: openNotesPanel,
   history: () => go("payments"),
   support: () => go("help"),
   language: () => go("language"),
@@ -261,25 +480,44 @@ const actions = {
   te: () => { keep("lang", "te"); render(); },
   clear: () => { keep("contact", {}); alert("Cleared"); },
   logout: () => signOut(auth),
-  delete: removeAccount
+  delete: removeAccount,
+  startRide: () => save(active(), { status: "Ride started", otp: $("rideOtp").value.trim(), startedAt: serverTimestamp() })
+    .catch(() => alert("Wrong OTP. Ask the customer again.")),
+  finishRide() {
+    const b = active();
+    if (!b) return;
+    const msg = b.payment === "UPI"
+      ? "Did you receive ₹" + b.fare + " in your UPI app / bank account?"
+      : "Reached the drop and collected cash?";
+    if (!confirm(msg)) return;
+    const commission = Math.round(b.fare * 0.1);
+    const batch = writeBatch(db);
+    batch.set(doc(db, "bookings", b.id),
+      { status: "Completed", completedAt: serverTimestamp(), commission }, { merge: true });
+    batch.set(doc(db, "driverWallets", user.uid),
+      { pending: increment(commission), generated: increment(commission), lastBooking: b.id }, { merge: true });
+    batch.commit().catch(e => alert("Could not complete: " + e.code));
+  }
 };
 
 document.addEventListener("click", (e) => {
+  if ("Notification" in window && Notification.permission === "default") {
+    Notification.requestPermission().catch(() => {});
+  }
   const to = e.target.closest("[data-go]");
-  if (to) return go(to.dataset.go);
+  if (to) {
+    const target = to.dataset.go;
+    if (target === "documents") { e.preventDefault(); e.stopImmediatePropagation(); openDocsPanel(); return; }
+    if (target === "notifications") { e.preventDefault(); e.stopImmediatePropagation(); openNotesPanel(); return; }
+    go(target);
+    return;
+  }
   const act = e.target.closest("[data-act]");
-  if (act) actions[act.dataset.act]();
-});
+  if (act && actions[act.dataset.act]) actions[act.dataset.act]();
+}, true);
 
 document.addEventListener("change", (e) => {
-  if (e.target.id === "date") { date = e.target.value; return render(true); }
-  const key = e.target.dataset.doc;
-  const file = e.target.files?.[0];
-  if (!key || !file) return;
-  if (!["image/jpeg", "image/png", "application/pdf"].includes(file.type) || file.size > 5 * 1024 * 1024)
-    return alert("Choose a JPG, PNG or PDF under 5 MB.");
-  picked[key] = { name: file.name, url: file.type.startsWith("image") ? URL.createObjectURL(file) : "" };
-  render(true);
+  if (e.target.id === "date") { date = e.target.value; render(true); }
 });
 
 document.addEventListener("submit", async (e) => {
@@ -312,226 +550,93 @@ document.addEventListener("submit", async (e) => {
   } catch (err) { alert("Could not save: " + err.code); }
 });
 
+/* ===== New ride alert (matching vehicle + within 8 km + approved + due < ₹100) ===== */
+function listenAlerts() {
+  if (!user || !data.driver.approved || data.driver.suspended) {
+    stopAlerts?.();
+    stopAlerts = null;
+    return;
+  }
+  if (stopAlerts) return;
+  stopAlerts = onSnapshot(query(collection(db, "bookings"), where("status", "==", "Searching")), (s) => {
+    s.docChanges().forEach(c => {
+      if (c.type !== "added" || alerted.has(c.doc.id)) return;
+      const b = c.doc.data();
+      const created = b.createdAt?.toMillis ? b.createdAt.toMillis() : Date.now();
+      if (Date.now() - created > EXPIRE_MS) return;
+      if (pending() >= 100 || active()) return;
+      if (!data.profile.vehicle || b.vehicle !== data.profile.vehicle) return;
+      const km = away(b.pickupPoint);
+      if (km > MAX_KM) return;
+
+      alerted.add(c.doc.id);
+      navigator.vibrate?.([400, 150, 400]);
+      if (Notification?.permission === "granted") {
+        try {
+          new Notification(`New ${b.vehicle} ride · ₹${b.fare}`, { body: `${km.toFixed(1)} km away · Tap to open` });
+        } catch {}
+      }
+      document.getElementById("rz-ride-alert")?.remove();
+      const box = document.createElement("div");
+      box.id = "rz-ride-alert";
+      box.textContent = `🔔 New ${b.vehicle} ride · ${km.toFixed(1)} km away · ₹${b.fare} — Tap to view`;
+      box.style.cssText = "position:fixed;top:12px;left:12px;right:12px;z-index:1500;padding:15px;border-radius:14px;background:#12a063;color:#fff;font-weight:700;text-align:center;box-shadow:0 8px 24px rgba(0,0,0,.25);cursor:pointer";
+      box.onclick = () => { location.href = "live.html"; };
+      document.body.appendChild(box);
+      setTimeout(() => box.remove(), 8000);
+    });
+  }, () => {});
+}
+
 function listen() {
+  unsubs.forEach(fn => fn());
+  unsubs = [];
   const fail = (e) => { note = "Database error: " + e.code; render(); };
+
   [["drivers", "driver"], ["driverDocuments", "docs"], ["driverWallets", "wallet"], ["users", "profile"]]
-    .forEach(([name, key]) => onSnapshot(doc(db, name, user.uid), s => { data[key] = s.data() || {}; render(); }, fail));
+    .forEach(([name, key]) => {
+      unsubs.push(onSnapshot(doc(db, name, user.uid), s => {
+        data[key] = s.data() || {};
+        if (key === "driver") listenAlerts();
+        render();
+      }, fail));
+    });
+
   [["bookings", "bookings"], ["commissionLedger", "ledger"], ["notifications", "notifications"]]
-    .forEach(([name, key]) => onSnapshot(query(collection(db, name), where("driverId", "==", user.uid)), s => {
-      data[key] = s.docs.map(d => ({ id: d.id, ...d.data() }))
-        .sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
-      render();
-    }, fail));
+    .forEach(([name, key]) => {
+      unsubs.push(onSnapshot(query(collection(db, name), where("driverId", "==", user.uid)), s => {
+        data[key] = s.docs.map(d => ({ id: d.id, ...d.data() }))
+          .sort((a, b) => (b.createdAt?.seconds || Date.now() / 1000) - (a.createdAt?.seconds || Date.now() / 1000));
+        if (key === "notifications") updateLatestNote();
+        render();
+      }, fail));
+    });
+
+  unsubs.push(onSnapshot(query(collection(db, "messages"), where("to", "in", ["riders", user.uid])), s => {
+    data.messages = s.docs.map(d => d.data()).sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
+    updateLatestNote();
+  }, () => {}));
+}
+
+/* ===== Track GPS (for 8 km alerts + sending rider location during active ride) ===== */
+if (navigator.geolocation) {
+  navigator.geolocation.watchPosition((pos) => {
+    here = pos.coords;
+    const b = active();
+    if (!b || !["Rider assigned", "Ride started"].includes(b.status) || Date.now() - sentAt < 10000) return;
+    sentAt = Date.now();
+    save(b, { riderLoc: { lat: pos.coords.latitude, lng: pos.coords.longitude }, riderAt: serverTimestamp() })
+      .catch(() => {});
+  }, () => {}, { enableHighAccuracy: true, maximumAge: 10000 });
 }
 
 window.onhashchange = () => { render(true); window.scrollTo(0, 0); };
 
 onAuthStateChanged(auth, (u) => {
+  unsubs.forEach(fn => fn()); unsubs = [];
+  stopAlerts?.(); stopAlerts = null;
   if (!u || u.isAnonymous) return location.replace("login.html");
   user = u;
   listen();
   render();
 });
-
-/* ===== Active ride: customer details, OTP, UPI, complete ===== */
-let contact = {}, contactId = "", sentId = "", sentUpiId = "";
-const save = (b, values) => setDoc(doc(db, "bookings", b.id), values, { merge: true });
-
-screens.requests = () => {
-  const b = active();
-  if (!b) return empty("No active ride", "Tap Live requests for new bookings.");
-  if (contactId !== b.id) {
-    contactId = b.id; contact = {};
-    onSnapshot(doc(db, "bookingContact", b.id), s => { contact = s.data() || {}; render(); }, () => {});
-  }
-  const phone = riderPhone();
-  if (!b.driverPhone && phone && sentId !== b.id) {
-    sentId = b.id;
-    save(b, {
-      driverName: data.profile.name || "Rider",
-      driverPhone: phone,
-      vehicleName: data.profile.brand || b.vehicle,
-      vehicleNumber: data.profile.number || "",
-      driverUpi: data.profile.upi || ""
-    }).catch(e => alert("Could not send your details: " + e.code));
-  } else if (b.status === "Rider assigned" && !b.driverUpi && data.profile.upi && sentUpiId !== b.id) {
-    sentUpiId = b.id;
-    save(b, { driverUpi: data.profile.upi }).catch(() => {});
-  }
-  const started = b.status === "Ride started";
-  const isUpi = b.payment === "UPI";
-  const p = started ? b.dropPoint : b.pickupPoint;
-  return card(`<span class="badge">${esc(b.status)} · ${esc(b.payment || "Cash")}</span>` +
-      row("Customer", esc(contact.name || "Customer")) + row("Mobile", esc(contact.phone || "Not given")) +
-      row("Pickup", esc(b.pickup)) + row("Drop", esc(b.drop)) +
-      row(isUpi ? "Collect via UPI" : "Collect cash", money(b.fare))) +
-    (!phone ? card("<strong>Add your mobile number</strong><p class='muted'>Open Profile → Personal Information so the customer can call you.</p>", "warn") : "") +
-    (isUpi && !data.profile.upi ? card("<strong>Add your UPI ID</strong><p class='muted'>Open Profile → Personal Information to add your UPI ID, or collect cash.</p>", "warn") : "") +
-    (isUpi && started ? card("<strong>Verify UPI payment</strong><p class='muted'>Confirm " + money(b.fare) + " arrived in your UPI app / bank SMS before completing the ride.</p>") : "") +
-    link(started ? "Go to drop" : "Go to customer", "https://www.google.com/maps/dir/?api=1&destination=" + p.lat + "," + p.lng, "btn-primary") +
-    (contact.phone ? link("Call customer", "tel:+91" + esc(contact.phone)) : "") +
-    (started ? button("Complete ride", "finishRide")
-      : card(`<div class="field"><label>Customer OTP</label><input id="rideOtp" type="tel" maxlength="4"></div>` + button("Start ride", "startRide")));
-};
-
-actions.startRide = () => save(active(), { status: "Ride started", otp: $("rideOtp").value.trim(), startedAt: serverTimestamp() })
-  .catch(() => alert("Wrong OTP. Ask the customer again."));
-
-actions.finishRide = () => {
-  const b = active();
-  if (!b) return;
-  const msg = b.payment === "UPI"
-    ? "Did you receive ₹" + b.fare + " in your UPI app / bank account?"
-    : "Reached the drop and collected cash?";
-  if (!confirm(msg)) return;
-  const commission = Math.round(b.fare * 0.1);
-  const batch = walletBatch(db);
-  batch.set(doc(db, "bookings", b.id),
-    { status: "Completed", completedAt: serverTimestamp(), commission }, { merge: true });
-  batch.set(doc(db, "driverWallets", user.uid),
-    { pending: add(commission), generated: add(commission), lastBooking: b.id }, { merge: true });
-  batch.commit().catch(e => alert("Could not complete: " + e.code));
-};
-
-/* ===== Send rider location to the customer ===== */
-let sentAt = 0;
-navigator.geolocation.watchPosition((pos) => {
-  const b = active();
-  if (!b || !["Rider assigned", "Ride started"].includes(b.status) || Date.now() - sentAt < 10000) return;
-  sentAt = Date.now();
-  save(b, { riderLoc: { lat: pos.coords.latitude, lng: pos.coords.longitude }, riderAt: serverTimestamp() })
-    .catch(() => {});
-}, () => {}, { enableHighAccuracy: true });
-
-/* ===== WhatsApp and Telegram support ===== */
-const WA = "917093255198", TG = "RidezaSupport";
-const oldHelp = screens.help;
-screens.help = () => link("WhatsApp support", "https://wa.me/" + WA, "btn-primary") +
-  link("Telegram support", "https://t.me/" + TG) + oldHelp();
-
-/* ===== New ride alert ===== */
-let stopAlerts;
-onAuthStateChanged(auth, (u) => {
-  stopAlerts?.();
-  if (!u) return;
-  const q = query(collection(db, "bookings"), where("status", "==", "Searching"));
-  stopAlerts = onSnapshot(q, (s) => s.docChanges().forEach(c => {
-    const b = c.doc.data();
-    if (c.type !== "added" || Date.now() - (b.createdAt?.toMillis() ?? 0) > 600000) return;
-    navigator.vibrate?.([400, 150, 400]);
-    const box = document.createElement("div");
-    box.textContent = "🔔 New " + b.vehicle + " ride · ₹" + b.fare + ". Open Live requests.";
-    box.style.cssText = "position:fixed;top:10px;left:10px;right:10px;z-index:999;padding:16px;border-radius:12px;background:#12a870;color:#fff";
-    box.onclick = () => box.remove();
-    document.body.appendChild(box);
-  }), () => {});
-});
-
-/* ===== Admin connect (rider) ===== */
-import { getAuth as rzAuth } from "https://www.gstatic.com/firebasejs/13.5.1/firebase-auth.js";
-import { getFirestore as rzDb, doc as rzDoc, getDoc as rzGet, setDoc as rzSet, getDocs as rzList,
-  collection as rzCol, query as rzQuery, where as rzWhere } from "https://www.gstatic.com/firebasejs/13.5.1/firebase-firestore.js";
-
-async function rzPanel(type) {
-  const user = rzAuth().currentUser;
-  if (!user) return alert("Login first");
-  const db = rzDb(), box = document.createElement("div");
-  box.style.cssText = "position:fixed;inset:0;z-index:2000;background:#fff;color:#111;padding:20px;overflow:auto";
-  const addEl = (tag, text) => box.appendChild(Object.assign(document.createElement(tag), { textContent: text }));
-  addEl("button", "Back").onclick = () => box.remove();
-  addEl("h2", type === "docs" ? "Documents" : "Notifications");
-  document.body.appendChild(box);
-  try {
-    if (type === "docs") {
-      for (const [key, label] of [["photo", "Your photo"], ["licence", "Driving licence"], ["rc", "Vehicle RC"]]) {
-        addEl("p", label);
-        const input = addEl("input", "");
-        input.type = "file";
-        input.accept = "image/*";
-        input.onchange = async () => {
-          try {
-            const img = await createImageBitmap(input.files[0]);
-            const c = document.createElement("canvas"), s = Math.min(1, 900 / Math.max(img.width, img.height));
-            c.width = img.width * s; c.height = img.height * s;
-            c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
-            await rzSet(rzDoc(db, "driverDocuments", user.uid), { [key]: c.toDataURL("image/jpeg", 0.6) }, { merge: true });
-            alert(label + " uploaded");
-          } catch (e) { alert("Upload failed: " + (e.code || e.message)); }
-        };
-      }
-      return;
-    }
-    const upi = (await rzGet(rzDoc(db, "settings", "app"))).data()?.upi;
-    const due = (await rzGet(rzDoc(db, "driverWallets", user.uid))).data()?.pending || 0;
-    addEl("p", "Commission due: ₹" + due);
-    if (upi && due > 0) addEl("a", "Pay by UPI to " + upi).href =
-      "upi://pay?pa=" + encodeURIComponent(upi) + "&pn=RIDEZA&am=" + due + "&cu=INR";
-    const s = await rzList(rzQuery(rzCol(db, "messages"), rzWhere("to", "in", ["riders", user.uid])));
-    s.docs.map(d => d.data()).sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0))
-      .forEach(m => addEl("p", m.text));
-    if (s.empty) addEl("p", "No notifications yet");
-  } catch (e) { addEl("p", "Error: " + e.code); }
-}
-
-document.addEventListener("click", (e) => {
-  const b = e.target.closest("button,a,[role=button]");
-  let type = b && [...b.attributes].some(a => /notif|bell/i.test(a.value)) ? "notes" : "";
-  for (let el = e.target, i = 0; el && i < 4 && !type; el = el.parentElement, i++) {
-    if (el.textContent.trim().toLowerCase() === "documents") type = "docs";
-  }
-  if (!type) return;
-  e.preventDefault(); e.stopImmediatePropagation();
-  rzPanel(type);
-}, true);
-
-/* ===== Documents theme ===== */
-const rzOld = rzPanel;
-rzPanel = async function (type) {
-  if (type !== "docs") return rzOld(type);
-  const user = rzAuth().currentUser;
-  if (!user) return alert("Login first");
-  const db = rzDb(), box = document.createElement("div");
-  box.style.cssText = "position:fixed;inset:0;z-index:2000;background:#f3f2fa;color:#1c1b29;padding:16px;overflow:auto";
-  const addEl = (tag, text, css, parent = box) => {
-    const el = Object.assign(document.createElement(tag), { textContent: text });
-    el.style.cssText = css;
-    return parent.appendChild(el);
-  };
-
-  addEl("button", "← Back", "border:0;border-radius:12px;padding:10px 16px;background:#fff;color:#5b3fd6;font-weight:700")
-    .onclick = () => box.remove();
-  const head = addEl("div", "", "margin:14px 0;padding:22px;border-radius:20px;color:#fff;background:linear-gradient(135deg,#1c1b29,#5b3fd6)");
-  addEl("h2", "My documents", "margin:0 0 6px", head);
-  addEl("p", "Upload clear photos for admin approval", "margin:0;opacity:.8", head);
-
-  for (const [key, icon, label] of [["photo", "🧑", "Your photo"], ["licence", "🪪", "Driving licence"], ["rc", "🛵", "Vehicle RC"]]) {
-    const item = addEl("div", "", "background:#fff;border-radius:18px;padding:16px;margin:12px 0;box-shadow:0 4px 14px #5b3fd61a");
-    addEl("p", icon + "  " + label, "font-weight:700;font-size:17px;margin:0 0 10px", item);
-    const saved = data.docs[key];
-    const approved = saved === "Approved";
-    const status = addEl("span", approved ? "✓ Approved" : saved ? "Submitted" : "Not uploaded",
-      "display:inline-block;padding:5px 12px;border-radius:20px;font-size:13px;font-weight:700;background:" +
-      (approved ? "#e3f6ec;color:#16a05d" : "#fff4dc;color:#a86b00"), item);
-    if (approved) continue;
-
-    const pick = addEl("label", "", "display:block;margin-top:12px;padding:16px;text-align:center;border:2px dashed #5b3fd6;border-radius:14px;background:#f7f5ff;color:#5b3fd6;font-weight:700", item);
-    const text = addEl("span", saved ? "⬆ Change photo" : "⬆ Choose photo", "", pick);
-    const input = addEl("input", "", "display:none", pick);
-    input.type = "file";
-    input.accept = "image/*";
-    input.onchange = async () => {
-      if (!input.files[0]) return;
-      try {
-        status.textContent = "Uploading...";
-        const img = await createImageBitmap(input.files[0]);
-        const c = document.createElement("canvas"), s = Math.min(1, 900 / Math.max(img.width, img.height));
-        c.width = img.width * s; c.height = img.height * s;
-        c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
-        await rzSet(rzDoc(db, "driverDocuments", user.uid), { [key]: c.toDataURL("image/jpeg", 0.6) }, { merge: true });
-        status.textContent = "✓ Submitted";
-        text.textContent = "⬆ Change photo";
-      } catch (e) { status.textContent = "Upload failed: " + (e.code || e.message); }
-    };
-  }
-  document.body.appendChild(box);
-};
