@@ -13,9 +13,9 @@
   "theme_color": "#142766",
   "categories": ["business", "travel", "navigation"],
   "icons": [
-    { "src": "./IMG_partner-icon-192_png_20261230_002203.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
-    { "src": "./IMG_partner-icon-192_png_20261230_002203.png", "sizes": "192x192", "type": "image/png", "purpose": "maskable" },
-    { "src": "./IMG_partner-icon-512_png_20261230_002208.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
-    { "src": "./IMG_partner-icon-512_png_20261230_002208.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+    { "src": "./IMG_rideza-partner-192_png_20261230_031449.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "./IMG_rideza-partner-192_png_20261230_031449.png", "sizes": "192x192", "type": "image/png", "purpose": "maskable" },
+    { "src": "./IMG_rideza-partner-512_png_20261230_031452.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "./IMG_rideza-partner-512_png_20261230_031452.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
   ]
 }
