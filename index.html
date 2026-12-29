@@ -3,7 +3,9 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>RIDEZA Partner</title>
+<meta name="theme-color" content="#142766">
+<title>RIDEZA Rider Partner</title>
+<link rel="manifest" href="manifest.json">
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
 body{min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;
@@ -16,12 +18,15 @@ h1{font-size:28px;letter-spacing:3px;font-weight:800}
 p{color:#b9c8ff;font-size:13px;margin-top:6px}
 noscript a{color:#fff;margin-top:16px;display:inline-block}
 </style>
-<script>location.replace("login.html");</script>
 </head>
 <body>
   <div class="mark">R</div>
   <h1>RIDEZA</h1>
   <p>Rider Partner</p>
   <noscript><a href="login.html">Open RIDEZA Partner</a></noscript>
+  <script>
+    if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
+    location.replace("login.html");
+  </script>
 </body>
 </html>
