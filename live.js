@@ -12,7 +12,7 @@ import {
   serverTimestamp
 } from "https://www.gstatic.com/firebasejs/13.5.1/firebase-firestore.js";
 
-const EXPIRE_SEC = 600; // 10 minutes (matches Firestore rules)
+const EXPIRE_SEC = 600;
 
 const db = getFirestore(auth.app);
 const view = document.getElementById("view");
@@ -31,6 +31,7 @@ let gpsError = "";
 let dbError = "";
 let statusSentAt = 0;
 let stopSearching = null;
+let lastKey = "";
 
 const rejected = new Set();
 const notified = new Set();
@@ -108,10 +109,13 @@ function blockMessage() {
   return null;
 }
 
-function render() {
+function render(force = false) {
   if (!user) return;
   const blocked = blockMessage();
   if (blocked) {
+    const key = "B:" + blocked[0] + "|" + blocked[1];
+    if (!force && key === lastKey) return;
+    lastKey = key;
     view.innerHTML = `<div class="empty"><h3>${esc(blocked[0])}</h3><p>${esc(blocked[1])}</p></div>`;
     return;
   }
@@ -124,6 +128,13 @@ function render() {
     .sort((a, b) => away(a.pickupPoint) - away(b.pickupPoint));
 
   open.forEach(b => notifyRide(b, away(b.pickupPoint)));
+
+  const key = open.length
+    ? "O:" + open.map(b => b.id + ":" + away(b.pickupPoint).toFixed(1) + ":" + b.fare + ":" + (b.payment || "")).join("|")
+    : "E:" + vehicle + ":" + fresh.length + ":" + sameVehicle.length + ":" + maxKm + ":" + dbError;
+
+  if (!force && key === lastKey) return;
+  lastKey = key;
 
   if (!open.length) {
     view.innerHTML = `<div class="empty">
@@ -145,11 +156,24 @@ function render() {
       ${row("To pickup", km.toFixed(1) + " km")}
       ${row("Trip distance", esc(b.km) + " km")}
       ${row("Fare", "₹" + esc(b.fare))}
-      ${row("Expires in", left(b) + "s")}
+      ${row("Expires in", `<span data-left="${esc(b.id)}">${left(b)}s</span>`)}
       <button class="btn btn-primary" data-accept="${esc(b.id)}">ACCEPT RIDE</button>
       <button class="btn btn-light" data-reject="${esc(b.id)}">REJECT RIDE</button>
     </div>`;
   }).join("");
+}
+
+// Fast 1s countdown update without rebuilding the whole page
+function tickCountdowns() {
+  let expired = false;
+  document.querySelectorAll("[data-left]").forEach(el => {
+    const b = list.find(x => x.id === el.dataset.left);
+    if (!b) return;
+    const s = left(b);
+    el.textContent = s + "s";
+    if (s <= 0) expired = true;
+  });
+  if (expired) render(true);
 }
 
 function listenSearching() {
@@ -191,7 +215,7 @@ async function accept(id) {
     location.href = "dashboard.html#requests";
   } catch (e) {
     alert("Could not accept: " + (e.message || e.code));
-    render();
+    render(true);
   }
 }
 
@@ -199,7 +223,7 @@ view.addEventListener("click", (e) => {
   const acc = e.target.closest("[data-accept]");
   if (acc) { acc.disabled = true; accept(acc.dataset.accept); return; }
   const rej = e.target.closest("[data-reject]");
-  if (rej) { rejected.add(rej.dataset.reject); render(); }
+  if (rej) { rejected.add(rej.dataset.reject); render(true); }
 });
 
 document.addEventListener("click", () => {
@@ -236,5 +260,5 @@ onAuthStateChanged(auth, (u) => {
     );
   }
 
-  setInterval(render, 1000);
+  setInterval(tickCountdowns, 1000);
 });
