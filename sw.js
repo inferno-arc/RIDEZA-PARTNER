@@ -1,4 +1,4 @@
-const CACHE = "rideza-partner-v3";
+const CACHE = "rideza-partner-v4";
 const ASSETS = ["./", "./index.html", "./login.html", "./dashboard.html", "./live.html", "./style.css", "./firebase.js", "./auth.js", "./dashboard.js", "./live.js", "./manifest.json"];
 
 self.addEventListener("install", (e) => {
