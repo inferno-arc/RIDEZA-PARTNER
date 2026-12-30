@@ -19,6 +19,7 @@ import {
 
 const EXPIRE_MS = 600000;
 const WA = "917093255198", TG = "RidezaSupport";
+const CHAT_QUICK = ["I'm on the way", "Reached pickup", "Please come out", "Call me"];
 
 const db = getFirestore(auth.app);
 const $ = (id) => document.getElementById(id);
@@ -35,6 +36,8 @@ let here = null, sentAt = 0, statusSentAt = 0, rLatest = 0;
 let maxKm = 8, commissionPct = 10;
 let contact = {}, contactId = "", sentId = "", sentUpiId = "";
 let unsubs = [], stopAlerts = null, stopContact = null;
+let stopChat = null, chatRideId = "", chatMsgs = [], chatSeen = 0, chatOpen = false;
+let ringTimer = null, ringMuted = false, audioCtx = null;
 let renderRaf = 0, lastNavKey = "", docsLoaded = false;
 const alerted = new Set();
 const data = {
@@ -97,11 +100,62 @@ const money = (n) => "₹" + Math.round((Number(n) || 0) * 100) / 100;
 
 const when = (ts) => ts?.toDate ? ts.toDate() : null;
 const day = (d) => d ? d.toLocaleDateString("en-CA") : "";
+const fmtTime = (ts) => ts?.toDate ? ts.toDate().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" }) : "";
 const completed = () => data.bookings.filter(b => b.status === "Completed");
 const share = (b) => (b.fare || 0) - (b.commission || 0);
 const pending = () => data.wallet.pending || 0;
 const active = () => data.bookings.find(b => !["Completed", "Cancelled"].includes(b.status));
 const save = (b, values) => setDoc(doc(db, "bookings", b.id), values, { merge: true });
+
+/* ===== Continuous Ride Alert Ringtone ===== */
+function chime() {
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+    const now = audioCtx.currentTime;
+    [[880, 0], [1174, 0.22]].forEach(([freq, offset]) => {
+      const o = audioCtx.createOscillator();
+      const g = audioCtx.createGain();
+      o.type = "sine";
+      o.frequency.value = freq;
+      g.gain.setValueAtTime(0.001, now + offset);
+      g.gain.exponentialRampToValueAtTime(0.32, now + offset + 0.03);
+      g.gain.exponentialRampToValueAtTime(0.001, now + offset + 0.3);
+      o.connect(g);
+      g.connect(audioCtx.destination);
+      o.start(now + offset);
+      o.stop(now + offset + 0.32);
+    });
+  } catch {}
+}
+
+function stopRing() {
+  if (ringTimer) { clearInterval(ringTimer); ringTimer = null; }
+  document.getElementById("rz-ride-alert")?.remove();
+}
+
+function startRideAlert(b, km) {
+  ringMuted = false;
+  if (Notification?.permission === "granted") {
+    try { new Notification(`New ${b.vehicle} ride · ₹${b.fare}`, { body: `${km.toFixed(1)} km away · Tap to open` }); } catch {}
+  }
+  stopRing();
+  const box = document.createElement("div");
+  box.id = "rz-ride-alert";
+  box.style.cssText = "position:fixed;top:12px;left:12px;right:12px;z-index:1500;padding:12px 14px;border-radius:14px;background:#12a063;color:#fff;font-weight:700;display:flex;align-items:center;justify-content:space-between;gap:8px;box-shadow:0 8px 24px rgba(0,0,0,.28)";
+  box.innerHTML = `<span id="rz-alert-open" style="flex:1;cursor:pointer">🔔 New ${esc(b.vehicle)} · ${km.toFixed(1)} km · ₹${esc(b.fare)}</span>
+    <button id="rz-alert-mute" type="button" style="border:0;border-radius:9px;padding:7px 11px;background:#fff;color:#0e6f45;font-weight:800;font-size:12px">Mute</button>`;
+  document.body.appendChild(box);
+  box.querySelector("#rz-alert-open").onclick = () => { stopRing(); location.href = "live.html"; };
+  box.querySelector("#rz-alert-mute").onclick = (e) => { e.stopPropagation(); ringMuted = true; stopRing(); };
+  chime();
+  navigator.vibrate?.([350, 120, 350]);
+  ringTimer = setInterval(() => {
+    if (ringMuted || active() || pending() >= 100) { stopRing(); return; }
+    chime();
+    navigator.vibrate?.([350, 120, 350]);
+  }, 3000);
+}
 
 /* Document status across sub-docs (when loaded) + tiny status doc */
 function docState(k) {
@@ -145,6 +199,130 @@ function total(from, to) {
 }
 const week = () => since((new Date().getDay() + 6) % 7);
 const month = () => since(new Date().getDate() - 1);
+
+/* ===== 7-Day Earnings Bar Chart ===== */
+function weekChartHtml() {
+  const days = [];
+  for (let i = 6; i >= 0; i--) {
+    const d = since(i);
+    const key = day(d);
+    const sum = completed()
+      .filter(b => day(when(b.completedAt)) === key)
+      .reduce((s, b) => s + share(b), 0);
+    days.push({ lbl: d.toLocaleDateString("en-IN", { weekday: "short" }).slice(0, 3), sum: Math.round(sum) });
+  }
+  const max = Math.max(100, ...days.map(x => x.sum));
+  return card(
+    `<strong style="display:block;margin-bottom:10px">${t("Last 7 days earnings", "గత 7 రోజుల సంపాదన")}</strong>
+     <div style="display:flex;align-items:flex-end;gap:6px;height:130px;padding-top:14px">
+       ${days.map(x => {
+         const pct = Math.max(x.sum > 0 ? 10 : 3, Math.round((x.sum / max) * 100));
+         return `<div style="flex:1;display:flex;flex-direction:column;align-items:center;height:100%;justify-content:flex-end;gap:4px">
+           <span style="font-size:10px;font-weight:700;color:#142766">${x.sum > 0 ? "₹" + x.sum : ""}</span>
+           <div style="width:100%;max-width:30px;height:${pct}%;background:${x.sum > 0 ? "#1d4ed8" : "#e3e8f4"};border-radius:7px 7px 3px 3px"></div>
+           <span style="font-size:10px;color:#66708f">${x.lbl}</span>
+         </div>`;
+       }).join("")}
+     </div>`
+  );
+}
+
+/* ===== In-App Chat with Customer (bookings/{id}/messages) ===== */
+function unreadChatCount() {
+  if (!user) return 0;
+  return chatMsgs.filter(m => m.senderId !== user.uid && (m.createdAt?.toMillis?.() || 0) > chatSeen).length;
+}
+
+function attachChat(rideId) {
+  if (rideId === chatRideId) return;
+  stopChat?.(); stopChat = null;
+  chatRideId = rideId;
+  chatMsgs = [];
+  chatSeen = Number(localStorage.getItem("rChatSeen_" + rideId) || 0);
+  if (!rideId) return;
+  stopChat = onSnapshot(collection(db, "bookings", rideId, "messages"), (s) => {
+    chatMsgs = s.docs.map(d => ({ id: d.id, ...d.data() }))
+      .sort((a, b) => (a.createdAt?.toMillis?.() || Date.now()) - (b.createdAt?.toMillis?.() || Date.now()));
+    if (chatOpen) {
+      chatSeen = Date.now();
+      localStorage.setItem("rChatSeen_" + rideId, String(chatSeen));
+      paintChatBox();
+    } else {
+      scheduleRender();
+    }
+  }, () => {});
+}
+
+function paintChatBox() {
+  const el = document.getElementById("rz-rchat-list");
+  if (!el) return;
+  el.innerHTML = chatMsgs.length
+    ? chatMsgs.map(m => {
+        const mine = m.senderId === user?.uid;
+        return `<div style="max-width:82%;padding:9px 12px;border-radius:14px;font-size:14px;line-height:1.35;word-break:break-word;align-self:${mine ? "flex-end" : "flex-start"};background:${mine ? "#1d4ed8" : "#e8ecf7"};color:${mine ? "#fff" : "#101936"}">
+          ${esc(m.text)}<small style="display:block;font-size:10px;opacity:.7;margin-top:3px">${mine ? "You" : "Customer"} · ${fmtTime(m.createdAt) || "now"}</small>
+        </div>`;
+      }).join("")
+    : `<p style="opacity:.6;text-align:center;margin:auto">No messages yet.</p>`;
+  el.scrollTop = el.scrollHeight;
+}
+
+function openChatPanel() {
+  const b = active();
+  if (!b || !["Rider assigned", "Ride started"].includes(b.status)) return;
+  attachChat(b.id);
+  chatOpen = true;
+  chatSeen = Date.now();
+  localStorage.setItem("rChatSeen_" + b.id, String(chatSeen));
+  document.getElementById("rz-chat-overlay")?.remove();
+  const box = document.createElement("div");
+  box.id = "rz-chat-overlay";
+  box.style.cssText = "position:fixed;inset:0;z-index:2100;background:#f2f5fc;color:#101936;padding:14px;display:flex;flex-direction:column;gap:10px";
+  box.innerHTML = `
+    <div style="display:flex;align-items:center;justify-content:space-between">
+      <button id="rz-rchat-close" type="button" style="border:0;border-radius:12px;padding:10px 14px;background:#fff;color:#1d4ed8;font-weight:700;box-shadow:0 2px 8px #0001">← Back</button>
+      <strong>Chat · ${esc(contact.name || "Customer")}</strong>
+      <span style="width:60px"></span>
+    </div>
+    <div id="rz-rchat-list" style="flex:1;overflow-y:auto;background:#fff;border-radius:16px;padding:12px;display:flex;flex-direction:column;gap:8px;box-shadow:0 4px 14px #101e5010"></div>
+    <div style="display:flex;flex-wrap:wrap;gap:6px">
+      ${CHAT_QUICK.map(q => `<button type="button" data-qchat="${esc(q)}" style="border:1px solid #cbd5f5;background:#fff;color:#142766;border-radius:999px;padding:7px 11px;font-size:12px;font-weight:600">${esc(q)}</button>`).join("")}
+    </div>
+    <form id="rz-rchat-form" style="display:flex;gap:8px" autocomplete="off">
+      <input id="rz-rchat-input" maxlength="300" placeholder="Type a message..." style="flex:1;padding:12px 14px;border-radius:12px;border:1px solid #cbd5f5;font-size:14px">
+      <button type="submit" style="border:0;border-radius:12px;padding:0 18px;background:#1d4ed8;color:#fff;font-weight:700">Send</button>
+    </form>`;
+  document.body.appendChild(box);
+  box.querySelector("#rz-rchat-close").onclick = () => { chatOpen = false; box.remove(); scheduleRender(); };
+  box.querySelectorAll("[data-qchat]").forEach(btn => {
+    btn.onclick = () => sendChatText(btn.dataset.qchat);
+  });
+  box.querySelector("#rz-rchat-form").onsubmit = async (e) => {
+    e.preventDefault();
+    const inp = box.querySelector("#rz-rchat-input");
+    const txt = inp.value;
+    if (!txt.trim()) return;
+    inp.value = "";
+    await sendChatText(txt);
+  };
+  paintChatBox();
+}
+
+async function sendChatText(text) {
+  const b = active();
+  const clean = String(text || "").trim().slice(0, 300);
+  if (!b || !user || !clean) return;
+  try {
+    await addDoc(collection(db, "bookings", b.id, "messages"), {
+      senderId: user.uid,
+      senderRole: "rider",
+      text: clean,
+      createdAt: serverTimestamp()
+    });
+  } catch (e) {
+    alert("Message failed: " + (e.code || e.message));
+  }
+}
 
 function blockReason() {
   if (data.driver.suspended) return t("Your account is suspended.", "మీ ఖాతా సస్పెండ్ చేయబడింది.");
@@ -213,8 +391,9 @@ const rideCard = (b) => card(
   `<span class="badge">${esc(b.status)}</span>` +
   row("Booking ID", esc(b.id)) + row("Pickup", esc(b.pickup)) + row("Drop", esc(b.drop)) +
   row("Gross fare", money(b.fare || 0)) + row("Commission", money(b.commission || 0)) +
+  (b.tip ? row("Customer tip", money(b.tip)) : "") +
   row("Your earning", money(share(b))) + row("Payment", esc(b.payment)) +
-  (b.rating ? row("Customer rating", "★".repeat(Number(b.rating)) + " (" + b.rating + "/5)") : "") +
+  (b.rating ? row("Customer rating", "★".repeat(Number(b.rating)) + " (" + b.rating + "/5)" + (b.ratingNote ? " · " + esc(b.ratingNote) : "")) : "") +
   row("Payout", esc(b.payout || (b.payment === "Cash" ? "Cash with you" : "UPI direct to you"))));
 
 const screens = {
@@ -242,6 +421,8 @@ const screens = {
   requests() {
     const b = active();
     if (!b) return empty(t("No active ride", "యాక్టివ్ రైడ్ లేదు"), t(`Tap Live requests for new bookings within ${maxKm} km.`, `${maxKm} కి.మీ. లోపల కొత్త బుకింగ్‌ల కోసం Live requests నొక్కండి.`));
+    stopRing();
+    attachChat(b.id);
     if (contactId !== b.id) {
       stopContact?.();
       contactId = b.id; contact = {};
@@ -264,8 +445,9 @@ const screens = {
     const started = b.status === "Ride started";
     const isUpi = b.payment === "UPI";
     const p = started ? b.dropPoint : b.pickupPoint;
+    const unread = unreadChatCount();
     return card(`<span class="badge">${esc(b.status)} · ${esc(b.payment || "Cash")}</span>` +
-        row(t("Customer", "కస్టమర్"), esc(contact.name || "Customer")) + row(t("Mobile", "మొబైల్"), esc(contact.phone || "Not given")) +
+        row(t("Customer", "కస్టమర్"), esc(contact.name || b.passengerName || "Customer")) + row(t("Mobile", "మొబైల్"), esc(contact.phone || "Not given")) +
         row(t("Pickup", "పికప్"), esc(b.pickup)) + row(t("Drop", "గమ్యం"), esc(b.drop)) +
         row(isUpi ? t("Collect via UPI", "UPI ద్వారా తీసుకోండి") : t("Collect cash", "నగదు తీసుకోండి"), money(b.fare))) +
       (!phone ? card("<strong>Add your mobile number</strong><p class='muted'>Open Profile → Personal Information so the customer can call you.</p>", "warn") : "") +
@@ -273,6 +455,7 @@ const screens = {
       (isUpi && started ? card("<strong>Verify UPI payment</strong><p class='muted'>Confirm " + money(b.fare) + " arrived in your UPI app / bank SMS before completing the ride.</p>") : "") +
       link(started ? t("Go to drop", "గమ్యానికి వెళ్ళండి") : t("Go to customer", "కస్టమర్ వద్దకు వెళ్ళండి"), "https://www.google.com/maps/dir/?api=1&destination=" + p.lat + "," + p.lng, "btn-primary") +
       (contact.phone ? link(t("Call customer", "కస్టమర్‌కు కాల్"), "tel:+91" + esc(contact.phone)) : "") +
+      button(t("Chat with customer", "కస్టమర్‌తో చాట్") + (unread ? ` (${unread} new)` : ""), "openChat", "btn-light") +
       (started
         ? button(t("Complete ride", "రైడ్ పూర్తి చేయండి"), "finishRide")
         : card(`<div class="field"><label>${t("Customer OTP", "కస్టమర్ OTP")}</label><input id="rideOtp" type="tel" maxlength="4" placeholder="4-digit OTP"></div>` +
@@ -282,8 +465,11 @@ const screens = {
 
   earnings() {
     const list = completed().filter(b => !date || day(when(b.completedAt)) === date);
-    return card(row(t("Today", "ఈరోజు"), total(since(0))) + row(t("Yesterday", "నిన్న"), total(since(1), since(0))) +
+    const totalTips = completed().reduce((s, b) => s + (Number(b.tip) || 0), 0);
+    return weekChartHtml() +
+      card(row(t("Today", "ఈరోజు"), total(since(0))) + row(t("Yesterday", "నిన్న"), total(since(1), since(0))) +
       row(t("This week", "ఈ వారం"), total(week())) + row(t("This month", "ఈ నెల"), total(month())) + row(t("Total", "మొత్తం"), total(new Date(0))) +
+      row(t("Tips received", "వచ్చిన టిప్స్"), money(totalTips)) +
       row(t("Cash rides", "నగదు రైడ్స్"), completed().filter(b => b.payment === "Cash").length) +
       row(t("UPI rides", "UPI రైడ్స్"), completed().filter(b => b.payment === "UPI" || b.payment === "Online").length) +
       row(t("Commission %", "కమిషన్ %"), commissionPct + "%") +
@@ -355,7 +541,8 @@ const screens = {
     return card(row(t("My rating", "నా రేటింగ్"), avg ? `★ ${avg} (${list.length})` : t("No ratings yet", "ఇంకా రేటింగ్‌లు లేవు"))) +
       list.map(b => card(
         `<div class="split"><strong>${"★".repeat(Number(b.rating))}<span style="color:#d5d7e2">${"★".repeat(5 - Number(b.rating))}</span></strong><span class="badge">${b.rating}/5</span></div>` +
-        `<p class="muted" style="margin-top:6px">${esc(b.pickup)} → ${esc(b.drop)} · ${money(b.fare)}</p>` +
+        (b.ratingNote ? `<p class="muted" style="margin-top:4px;font-weight:600">${esc(b.ratingNote)}</p>` : "") +
+        `<p class="muted" style="margin-top:6px">${esc(b.pickup)} → ${esc(b.drop)} · ${money(b.fare)}${b.tip ? " · Tip " + money(b.tip) : ""}</p>` +
         `<p class="muted">${day(when(b.completedAt || b.createdAt))}</p>`
       )).join("");
   },
@@ -392,7 +579,6 @@ const screens = {
 const current = () => screens[location.hash.slice(1)] ? location.hash.slice(1) : "home";
 const go = (k) => location.hash = k;
 
-// Batch rapid Firestore snapshot updates into a single smooth paint
 function scheduleRender() {
   if (renderRaf) return;
   renderRaf = requestAnimationFrame(() => { renderRaf = 0; render(); });
@@ -445,7 +631,7 @@ async function removeAccount() {
   } catch (e) { alert("Could not delete: " + e.code); }
 }
 
-/* ===== Overlay Panel: All 6 Documents (loads photos ONLY when opened!) ===== */
+/* ===== Overlay Panel: All 6 Documents (lazy-loaded!) ===== */
 async function openDocsPanel() {
   if (!user) return alert("Login first");
   const box = document.createElement("div");
@@ -567,6 +753,7 @@ const actions = {
   online: toggleOnline,
   share: shareDetails,
   openDocs: openDocsPanel,
+  openChat: openChatPanel,
   pay: () => go("wallet"),
   history: () => go("payments"),
   support: () => go("help"),
@@ -574,7 +761,7 @@ const actions = {
   en: () => { keep("lang", "en"); render(true); },
   te: () => { keep("lang", "te"); render(true); },
   clear: () => { keep("contact", {}); alert("Cleared"); },
-  logout: () => { pushOnlineStatus(false); signOut(auth); },
+  logout: () => { stopRing(); pushOnlineStatus(false); signOut(auth); },
   delete: removeAccount,
   startRide: () => save(active(), { status: "Ride started", otp: $("rideOtp").value.trim(), startedAt: serverTimestamp() })
     .catch(() => alert("Wrong OTP. Ask the customer again.")),
@@ -593,6 +780,13 @@ const actions = {
   finishRide() {
     const b = active();
     if (!b) return;
+    if (here && b.dropPoint?.lat != null && b.dropPoint?.lng != null) {
+      const distM = Math.round(away(b.dropPoint) * 1000);
+      if (distM > 300) {
+        const label = distM >= 1000 ? (distM / 1000).toFixed(1) + " km" : distM + " m";
+        if (!confirm(`⚠️ You are about ${label} away from the drop location.\nAre you sure you want to complete this ride now?`)) return;
+      }
+    }
     const msg = b.payment === "UPI"
       ? "Did you receive ₹" + b.fare + " in your UPI app / bank account?"
       : "Reached the drop and collected cash?";
@@ -608,6 +802,10 @@ const actions = {
 };
 
 document.addEventListener("click", (e) => {
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+  } catch {}
   if ("Notification" in window && Notification.permission === "default") {
     Notification.requestPermission().catch(() => {});
   }
@@ -628,6 +826,7 @@ document.addEventListener("change", (e) => {
 });
 
 document.addEventListener("submit", async (e) => {
+  if (e.target.id === "rz-rchat-form") return;
   e.preventDefault();
   const kind = e.target.dataset.form;
   const values = Object.fromEntries(new FormData(e.target));
@@ -670,10 +869,10 @@ document.addEventListener("submit", async (e) => {
   } catch (err) { alert("Could not save: " + err.code); }
 });
 
-/* ===== New ride alert (matching vehicle + within maxKm + approved + due < ₹100) ===== */
+/* ===== New ride alert with continuous ring ===== */
 function listenAlerts() {
   if (!user || !data.driver.approved || data.driver.suspended) {
-    stopAlerts?.(); stopAlerts = null; return;
+    stopAlerts?.(); stopAlerts = null; stopRing(); return;
   }
   if (stopAlerts) return;
   stopAlerts = onSnapshot(query(collection(db, "bookings"), where("status", "==", "Searching")), (s) => {
@@ -688,18 +887,7 @@ function listenAlerts() {
       if (km > maxKm) return;
 
       alerted.add(c.doc.id);
-      navigator.vibrate?.([400, 150, 400]);
-      if (Notification?.permission === "granted") {
-        try { new Notification(`New ${b.vehicle} ride · ₹${b.fare}`, { body: `${km.toFixed(1)} km away · Tap to open` }); } catch {}
-      }
-      document.getElementById("rz-ride-alert")?.remove();
-      const box = document.createElement("div");
-      box.id = "rz-ride-alert";
-      box.textContent = `🔔 New ${b.vehicle} ride · ${km.toFixed(1)} km away · ₹${b.fare} — Tap to view`;
-      box.style.cssText = "position:fixed;top:12px;left:12px;right:12px;z-index:1500;padding:15px;border-radius:14px;background:#12a063;color:#fff;font-weight:700;text-align:center;box-shadow:0 8px 24px rgba(0,0,0,.25);cursor:pointer";
-      box.onclick = () => { location.href = "live.html"; };
-      document.body.appendChild(box);
-      setTimeout(() => box.remove(), 8000);
+      startRideAlert(b, km);
     });
   }, () => {});
 }
@@ -731,6 +919,11 @@ function listen() {
         data[key] = s.docs.map(d => ({ id: d.id, ...d.data() }))
           .sort((a, b) => (b.createdAt?.seconds || Date.now() / 1000) - (a.createdAt?.seconds || Date.now() / 1000));
         if (key === "notifications") updateLatestNote();
+        if (key === "bookings") {
+          const act = active();
+          if (act) attachChat(act.id);
+          else { attachChat(""); document.getElementById("rz-chat-overlay")?.remove(); chatOpen = false; }
+        }
         scheduleRender();
       }, fail));
     });
@@ -741,7 +934,6 @@ function listen() {
   }, () => {}));
 }
 
-/* ===== Track GPS (8 km alerts + Admin Live Map + live riderLoc during active ride) ===== */
 if (navigator.geolocation) {
   navigator.geolocation.watchPosition((pos) => {
     here = pos.coords;
@@ -757,12 +949,15 @@ if (navigator.geolocation) {
   }, () => {}, { enableHighAccuracy: true, maximumAge: 10000 });
 }
 
+window.addEventListener("pagehide", stopRing);
 window.onhashchange = () => { render(true); window.scrollTo(0, 0); };
 
 onAuthStateChanged(auth, (u) => {
   unsubs.forEach(fn => fn()); unsubs = [];
-  stopAlerts?.(); stopAlerts = null;
+  stopAlerts?.(); stopAlerts = null; stopRing();
   stopContact?.(); stopContact = null; contactId = "";
+  stopChat?.(); stopChat = null; chatRideId = ""; chatOpen = false;
+  document.getElementById("rz-chat-overlay")?.remove();
   docsLoaded = false; data.docFiles = {};
   if (!u || u.isAnonymous) return location.replace("login.html");
   user = u;
