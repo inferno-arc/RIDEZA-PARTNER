@@ -32,6 +32,9 @@ let dbError = "";
 let statusSentAt = 0;
 let stopSearching = null;
 let lastKey = "";
+let ringTimer = null;
+let ringMuted = false;
+let audioCtx = null;
 
 const rejected = new Set();
 const notified = new Set();
@@ -49,26 +52,72 @@ function left(b) {
   return Math.max(0, Math.ceil(EXPIRE_SEC - Math.max(0, Date.now() - created) / 1000));
 }
 
-function beep() {
+function chime() {
   try {
-    const ctx = new (window.AudioContext || window.webkitAudioContext)();
-    const o = ctx.createOscillator();
-    const g = ctx.createGain();
-    o.connect(g);
-    g.connect(ctx.destination);
-    o.frequency.value = 880;
-    g.gain.setValueAtTime(0.25, ctx.currentTime);
-    g.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + 0.35);
-    o.start();
-    o.stop(ctx.currentTime + 0.35);
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+    const now = audioCtx.currentTime;
+    [[880, 0], [1174, 0.22]].forEach(([freq, offset]) => {
+      const o = audioCtx.createOscillator();
+      const g = audioCtx.createGain();
+      o.type = "sine";
+      o.frequency.value = freq;
+      g.gain.setValueAtTime(0.001, now + offset);
+      g.gain.exponentialRampToValueAtTime(0.32, now + offset + 0.03);
+      g.gain.exponentialRampToValueAtTime(0.001, now + offset + 0.3);
+      o.connect(g);
+      g.connect(audioCtx.destination);
+      o.start(now + offset);
+      o.stop(now + offset + 0.32);
+    });
   } catch {}
+}
+
+function stopRing() {
+  if (ringTimer) { clearInterval(ringTimer); ringTimer = null; }
+  document.getElementById("rz-ring-bar")?.remove();
+}
+
+function syncRingBar(count) {
+  let bar = document.getElementById("rz-ring-bar");
+  if (!count) { stopRing(); return; }
+  if (!bar) {
+    bar = document.createElement("div");
+    bar.id = "rz-ring-bar";
+    bar.style.cssText = "position:fixed;top:12px;left:12px;right:12px;z-index:999;padding:12px 14px;border-radius:14px;background:#12a063;color:#fff;font-weight:700;display:flex;align-items:center;justify-content:space-between;gap:10px;box-shadow:0 8px 24px rgba(0,0,0,.28)";
+    document.body.appendChild(bar);
+  }
+  bar.innerHTML = `<span>🔔 ${count} new ride${count > 1 ? "s" : ""} nearby</span>
+    <button id="rz-mute-btn" type="button" style="border:0;border-radius:10px;padding:7px 12px;background:#fff;color:#0e6f45;font-weight:800;font-size:12px;cursor:pointer">${ringMuted ? "Unmute" : "Mute ring"}</button>`;
+  bar.querySelector("#rz-mute-btn").onclick = () => {
+    ringMuted = !ringMuted;
+    if (!ringMuted) { chime(); navigator.vibrate?.([350, 120, 350]); }
+    syncRingBar(count);
+  };
+}
+
+function ensureRing(open) {
+  if (!open.length) {
+    ringMuted = false;
+    stopRing();
+    return;
+  }
+  syncRingBar(open.length);
+  if (!ringTimer) {
+    if (!ringMuted) { chime(); navigator.vibrate?.([350, 120, 350]); }
+    ringTimer = setInterval(() => {
+      if (!ringMuted) {
+        chime();
+        navigator.vibrate?.([350, 120, 350]);
+      }
+    }, 3000);
+  }
 }
 
 function notifyRide(b, km) {
   if (notified.has(b.id)) return;
   notified.add(b.id);
-  navigator.vibrate?.([400, 150, 400]);
-  beep();
+  ringMuted = false;
   if (Notification?.permission === "granted") {
     try {
       new Notification(`New ${b.vehicle} ride · ₹${b.fare}`, {
@@ -76,14 +125,6 @@ function notifyRide(b, km) {
       });
     } catch {}
   }
-  document.getElementById("rz-alert")?.remove();
-  const box = document.createElement("div");
-  box.id = "rz-alert";
-  box.textContent = `🔔 New ${b.vehicle} ride · ${km.toFixed(1)} km away · ₹${b.fare}`;
-  box.style.cssText = "position:fixed;top:12px;left:12px;right:12px;z-index:999;padding:15px;border-radius:14px;background:#12a063;color:#fff;font-weight:700;text-align:center;box-shadow:0 8px 24px rgba(0,0,0,.25)";
-  box.onclick = () => box.remove();
-  document.body.appendChild(box);
-  setTimeout(() => box.remove(), 6000);
 }
 
 function pushStatus() {
@@ -113,6 +154,7 @@ function render(force = false) {
   if (!user) return;
   const blocked = blockMessage();
   if (blocked) {
+    stopRing();
     const key = "B:" + blocked[0] + "|" + blocked[1];
     if (!force && key === lastKey) return;
     lastKey = key;
@@ -128,6 +170,7 @@ function render(force = false) {
     .sort((a, b) => away(a.pickupPoint) - away(b.pickupPoint));
 
   open.forEach(b => notifyRide(b, away(b.pickupPoint)));
+  ensureRing(open);
 
   const key = open.length
     ? "O:" + open.map(b => b.id + ":" + away(b.pickupPoint).toFixed(1) + ":" + b.fare + ":" + (b.payment || "")).join("|")
@@ -163,7 +206,6 @@ function render(force = false) {
   }).join("");
 }
 
-// Fast 1s countdown update without rebuilding the whole page
 function tickCountdowns() {
   let expired = false;
   document.querySelectorAll("[data-left]").forEach(el => {
@@ -202,6 +244,7 @@ function listenSearching() {
 async function accept(id) {
   const blocked = blockMessage();
   if (blocked) return alert(blocked[1]);
+  stopRing();
   try {
     await runTransaction(db, async (t) => {
       const ref = doc(db, "bookings", id);
@@ -227,10 +270,16 @@ view.addEventListener("click", (e) => {
 });
 
 document.addEventListener("click", () => {
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+  } catch {}
   if ("Notification" in window && Notification.permission === "default") {
     Notification.requestPermission().catch(() => {});
   }
 }, { once: true });
+
+window.addEventListener("pagehide", stopRing);
 
 onAuthStateChanged(auth, (u) => {
   if (!u || u.isAnonymous) return location.replace("login.html");
