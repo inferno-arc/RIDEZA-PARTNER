@@ -4,6 +4,7 @@ import { onAuthStateChanged, signOut, deleteUser }
 import {
   getFirestore,
   doc,
+  getDocs,
   collection,
   query,
   where,
@@ -33,7 +34,8 @@ let user = null, online = false, note = "", date = "";
 let here = null, sentAt = 0, statusSentAt = 0, rLatest = 0;
 let maxKm = 8, commissionPct = 10;
 let contact = {}, contactId = "", sentId = "", sentUpiId = "";
-let unsubs = [], stopAlerts = null;
+let unsubs = [], stopAlerts = null, stopContact = null;
+let renderRaf = 0, lastNavKey = "", docsLoaded = false;
 const alerted = new Set();
 const data = {
   driver: {}, docs: {}, docFiles: {}, wallet: {}, profile: {}, settings: {},
@@ -101,13 +103,14 @@ const pending = () => data.wallet.pending || 0;
 const active = () => data.bookings.find(b => !["Completed", "Cancelled"].includes(b.status));
 const save = (b, values) => setDoc(doc(db, "bookings", b.id), values, { merge: true });
 
-/* Document status across sub-docs + legacy doc */
+/* Document status across sub-docs (when loaded) + tiny status doc */
 function docState(k) {
   const f = data.docFiles[k];
   const leg = data.docs[k];
   if (f?.status === "Approved" || leg === "Approved") return { status: "Approved", reason: "", hasImg: !!f?.data };
   if (f?.status === "Rejected" || leg === "Rejected") return { status: "Rejected", reason: f?.rejectReason || "", hasImg: !!f?.data };
   if (f?.data) return { status: "Submitted", reason: "", hasImg: true };
+  if (leg === "Submitted") return { status: "Submitted", reason: "", hasImg: true };
   if (leg && String(leg).startsWith("data:image")) return { status: "Submitted", reason: "", hasImg: true };
   return { status: leg || "Not uploaded", reason: "", hasImg: false };
 }
@@ -153,7 +156,6 @@ function blockReason() {
   return "";
 }
 
-/* ===== Sync Online/Offline + Live GPS to Firestore (for Admin Live Map) ===== */
 function pushOnlineStatus(forceOnline = null) {
   if (!user) return;
   const isOn = forceOnline !== null ? forceOnline : online;
@@ -167,7 +169,6 @@ function pushOnlineStatus(forceOnline = null) {
   setDoc(doc(db, "driverStatus", user.uid), payload, { merge: true }).catch(() => {});
 }
 
-/* ===== Notification red dot ===== */
 function allNotes() {
   const fromMsgs = data.messages.map(m => ({ title: "RIDEZA", text: m.text || "", sec: m.createdAt?.seconds || 0 }));
   const fromNotes = data.notifications.map(n => ({ title: n.title || "RIDEZA", text: n.text || "", sec: n.createdAt?.seconds || 0 }));
@@ -242,8 +243,9 @@ const screens = {
     const b = active();
     if (!b) return empty(t("No active ride", "యాక్టివ్ రైడ్ లేదు"), t(`Tap Live requests for new bookings within ${maxKm} km.`, `${maxKm} కి.మీ. లోపల కొత్త బుకింగ్‌ల కోసం Live requests నొక్కండి.`));
     if (contactId !== b.id) {
+      stopContact?.();
       contactId = b.id; contact = {};
-      onSnapshot(doc(db, "bookingContact", b.id), s => { contact = s.data() || {}; render(); }, () => {});
+      stopContact = onSnapshot(doc(db, "bookingContact", b.id), s => { contact = s.data() || {}; scheduleRender(); }, () => {});
     }
     const phone = riderPhone();
     if (!b.driverPhone && phone && sentId !== b.id) {
@@ -390,6 +392,12 @@ const screens = {
 const current = () => screens[location.hash.slice(1)] ? location.hash.slice(1) : "home";
 const go = (k) => location.hash = k;
 
+// Batch rapid Firestore snapshot updates into a single smooth paint
+function scheduleRender() {
+  if (renderRaf) return;
+  renderRaf = requestAnimationFrame(() => { renderRaf = 0; render(); });
+}
+
 function render(force) {
   if (!user) return;
   if (!force && document.activeElement?.matches("#view input, #view textarea, #view select")) return;
@@ -398,8 +406,12 @@ function render(force) {
   $("title").textContent = tab === "home" ? "RIDEZA" : title(tab);
   $("who").textContent = riderPhone() || user.email || "";
   $("view").innerHTML = screens[tab]();
-  $("nav").innerHTML = ["home", "requests", "earnings", "wallet", "profile"]
-    .map(k => `<button data-go="${k}" class="${k === tab ? "on" : ""}">${icon(k)}${title(k)}</button>`).join("");
+  const navKey = tab + "|" + (isTe() ? "te" : "en");
+  if (force || navKey !== lastNavKey) {
+    lastNavKey = navKey;
+    $("nav").innerHTML = ["home", "requests", "earnings", "wallet", "profile"]
+      .map(k => `<button data-go="${k}" class="${k === tab ? "on" : ""}">${icon(k)}${title(k)}</button>`).join("");
+  }
   paintBellDot();
 }
 
@@ -433,8 +445,8 @@ async function removeAccount() {
   } catch (e) { alert("Could not delete: " + e.code); }
 }
 
-/* ===== Overlay Panel: All 6 Documents (sub-collection, zero 1 MB limit!) ===== */
-function openDocsPanel() {
+/* ===== Overlay Panel: All 6 Documents (loads photos ONLY when opened!) ===== */
+async function openDocsPanel() {
   if (!user) return alert("Login first");
   const box = document.createElement("div");
   box.style.cssText = "position:fixed;inset:0;z-index:2000;background:#f3f2fa;color:#1c1b29;padding:16px;overflow:auto";
@@ -447,7 +459,17 @@ function openDocsPanel() {
     .onclick = () => box.remove();
   const head = addEl("div", "", "margin:14px 0;padding:20px;border-radius:20px;color:#fff;background:linear-gradient(135deg,#1c1b29,#5b3fd6)");
   addEl("h2", "My documents (6)", "margin:0 0 6px;color:#fff", head);
-  addEl("p", "Upload clear photos. Each document is saved safely for admin review.", "margin:0;opacity:.85;font-size:13px", head);
+  const sub = addEl("p", docsLoaded ? "Upload clear photos. Each document is saved safely for admin review." : "Loading your uploaded photos...", "margin:0;opacity:.85;font-size:13px", head);
+  document.body.appendChild(box);
+
+  if (!docsLoaded) {
+    try {
+      const fSnap = await getDocs(collection(db, "driverDocuments", user.uid, "files"));
+      data.docFiles = Object.fromEntries(fSnap.docs.map(d => [d.id, d.data()]));
+      docsLoaded = true;
+    } catch {}
+    sub.textContent = "Upload clear photos. Each document is saved safely for admin review.";
+  }
 
   for (const [key, ico, label] of DOCS) {
     const ds = docState(key);
@@ -488,6 +510,7 @@ function openDocsPanel() {
           data: dataUrl, status: "Submitted", rejectReason: "", updatedAt: serverTimestamp()
         });
         await setDoc(doc(db, "driverDocuments", user.uid), { [key]: "Submitted" }, { merge: true });
+        data.docFiles[key] = { data: dataUrl, status: "Submitted", rejectReason: "" };
         status.textContent = "✓ Submitted";
         status.style.background = "#fff4dc";
         status.style.color = "#a86b00";
@@ -495,7 +518,6 @@ function openDocsPanel() {
       } catch (e) { status.textContent = "Upload failed: " + (e.code || e.message); }
     };
   }
-  document.body.appendChild(box);
 }
 
 /* ===== Overlay Panel: Notifications & Commission Pay ===== */
@@ -549,8 +571,8 @@ const actions = {
   history: () => go("payments"),
   support: () => go("help"),
   language: () => go("language"),
-  en: () => { keep("lang", "en"); render(); },
-  te: () => { keep("lang", "te"); render(); },
+  en: () => { keep("lang", "en"); render(true); },
+  te: () => { keep("lang", "te"); render(true); },
   clear: () => { keep("contact", {}); alert("Cleared"); },
   logout: () => { pushOnlineStatus(false); signOut(auth); },
   delete: removeAccount,
@@ -685,13 +707,13 @@ function listenAlerts() {
 function listen() {
   unsubs.forEach(fn => fn());
   unsubs = [];
-  const fail = (e) => { note = "Database error: " + e.code; render(); };
+  const fail = (e) => { note = "Database error: " + e.code; scheduleRender(); };
 
   unsubs.push(onSnapshot(doc(db, "settings", "app"), s => {
     data.settings = s.data() || {};
     if (Number(data.settings.maxKm) > 0) maxKm = Number(data.settings.maxKm);
     if (data.settings.commissionPct != null && Number(data.settings.commissionPct) >= 0) commissionPct = Number(data.settings.commissionPct);
-    render();
+    scheduleRender();
   }, () => {}));
 
   [["drivers", "driver"], ["driverDocuments", "docs"], ["driverWallets", "wallet"], ["users", "profile"]]
@@ -699,14 +721,9 @@ function listen() {
       unsubs.push(onSnapshot(doc(db, name, user.uid), s => {
         data[key] = s.data() || {};
         if (key === "driver") listenAlerts();
-        render();
+        scheduleRender();
       }, fail));
     });
-
-  unsubs.push(onSnapshot(collection(db, "driverDocuments", user.uid, "files"), s => {
-    data.docFiles = Object.fromEntries(s.docs.map(d => [d.id, d.data()]));
-    render();
-  }, () => {}));
 
   [["bookings", "bookings"], ["commissionLedger", "ledger"], ["notifications", "notifications"], ["paymentRequests", "payReqs"]]
     .forEach(([name, key]) => {
@@ -714,7 +731,7 @@ function listen() {
         data[key] = s.docs.map(d => ({ id: d.id, ...d.data() }))
           .sort((a, b) => (b.createdAt?.seconds || Date.now() / 1000) - (a.createdAt?.seconds || Date.now() / 1000));
         if (key === "notifications") updateLatestNote();
-        render();
+        scheduleRender();
       }, fail));
     });
 
@@ -745,8 +762,10 @@ window.onhashchange = () => { render(true); window.scrollTo(0, 0); };
 onAuthStateChanged(auth, (u) => {
   unsubs.forEach(fn => fn()); unsubs = [];
   stopAlerts?.(); stopAlerts = null;
+  stopContact?.(); stopContact = null; contactId = "";
+  docsLoaded = false; data.docFiles = {};
   if (!u || u.isAnonymous) return location.replace("login.html");
   user = u;
   listen();
-  render();
+  render(true);
 });
